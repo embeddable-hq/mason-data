@@ -19,6 +19,7 @@ paths:
   - "tests/integration/duck-table-rename.itest.ts"
   - "tests/integration/cli-table-rename.itest.ts"
   - "tests/integration/cli-table-drop.itest.ts"
+  - "tests/integration/cli-join-open.itest.ts"
   - "src/duck/kept.ts"
   - "src/duck/compact.ts"
   - "tests/duck-compact.test.ts"
@@ -220,6 +221,20 @@ paths:
   exists, joins the stream only once caught up, and a key's changes replayed in commit order end at its state whatever
   they start from; a slot new to the copy is caught up the same way, by ONE poll from the watermarks, never a fresh
   copy. (`src/duck/stream.ts`; "Logical replication")
+- **A table that joins the publication is caught up only once every transaction that wrote it before the join has
+  ended** (issue 1212: Postgres publishes none of an open transaction's changes from before an `ALTER PUBLICATION … SET
+  TABLE`, the catch-up's poll ran while it was open, and the row was lost while `mason status` said synced and
+  streamed). Every join is read where the publication is set or verified (`prepareReplication`: Mason's own made or set
+  to carry a table, a named one that carries a table it did not, and at a run's first check every replicated table not
+  in the stream yet), by ONE read of `pg_locks` right after it (`readJoins`, `joinedSql`: the transactions holding a
+  write lock on the table or a partition of it), never `pg_stat_activity`, which hides other roles. A table with a wait
+  (`joinWaits`, `joinsUnread`; `joinPending`) is not queued for its catch-up, a catch-up checks before its poll
+  (`joinOverNow`), and no catch-up or swap ends its mark while one is left (`catchUp`, `swapCaughtUp`). Each pass checks
+  again (`checkJoins`, `openSql`: which of those ids are still locked), woken by `wakeForJoins` after a quarter of the
+  wait, 2 s to 30 s. No lock is taken and nothing waits on the database. A read or check that fails leaves the wait
+  (fail closed), said once, and never fails the pass. On a standby the snapshot decides instead (`joinWaitOver`).
+  DETECTOR: `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`. ("A table that joins a
+  publication")
 - **A batch is committed before it is acknowledged**: whole transactions applied in one DuckDB transaction with the
   position they end at (`_mason.stream_state`), and only then sent to Postgres; a run that dies between skips what its
   record says it applied.

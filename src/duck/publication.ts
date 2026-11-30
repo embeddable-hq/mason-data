@@ -315,3 +315,105 @@ export async function readNamedPublication(pg: PgConnection, publication: string
   catch (e) { throw new Error(`the publication's catalog query did not answer JSON (${(e as Error).message}): ${text.slice(0, 200)}`); }
   return describedOf(answer, publication);
 }
+
+// ------------------------------------------------------------------ a table that joins a publication (issue 1212)
+
+/**
+ * WHAT A TABLE JOINING A PUBLICATION LEAVES OUT OF THE STREAM, AND HOW ITS CATCH-UP KNOWS IT IS OVER (issue 1212). Postgres
+ * publishes no change written BEFORE the table joined (an `ALTER PUBLICATION … SET TABLE`, a `CREATE PUBLICATION`, the
+ * owner's `ADD TABLE`), even when the transaction that wrote it commits after: its insert before the join is never sent,
+ * its insert after is. A catch-up poll taken while that transaction is open cannot see it either. So a table's
+ * catch-up covers it only when it is taken after every transaction that wrote the table before the join has ended.
+ *
+ * Those transactions are found by their LOCKS, read once just after the join (`joinedSql`): a write takes a
+ * `RowExclusiveLock` (or stronger) on the table, or on the partition it writes, and holds it until the transaction
+ * ends, and a transaction with a write holds a lock on its own transaction id. `pg_locks` is read by any role, where
+ * `pg_stat_activity` hides other roles' sessions. Then each check (`openSql`) asks only whether one of those ids is
+ * still held: no lock is taken and nothing waits on the database. A transaction that held no write lock on the table
+ * at the read wrote nothing to it before the join: its later writes are published.
+ *
+ * On a STANDBY the primary's locks are not in `pg_locks`, so the snapshot decides instead: every transaction running
+ * when the join was read (`pg_snapshot_xmax` then) must be over (`pg_snapshot_xmin` now at or past it). A transaction
+ * that took its id after every transaction completed by then is not covered there (docs/DESIGN.md "A table that joins
+ * a publication").
+ */
+export interface JoinWait {
+  /** the transactions that held a write lock on the table just after it joined (32-bit ids, as `pg_locks` gives them) */
+  xids: string[];
+  /** the server was a standby at that read: the snapshot decides (`xmax`) */
+  standby: boolean;
+  /** `pg_snapshot_xmax(pg_current_snapshot())` at that read: every transaction running then has an id below it, or
+   *  completed none after its own */
+  xmax: string;
+  /** when the join was read (ms), and when it is checked next (`JOIN_RECHECK`) */
+  since: number;
+  checkAt: number;
+  /** the run's log said it waits (once a wait) */
+  said?: boolean;
+}
+
+/** the write locks a transaction takes on a table (`ROW EXCLUSIVE` and stronger: INSERT, UPDATE, DELETE, MERGE, COPY
+ *  FROM, TRUNCATE, an ALTER TABLE that rewrites) */
+const WRITE_LOCKS = ["RowExclusiveLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"];
+
+/**
+ * ONE READ, JUST AFTER TABLES JOINED A PUBLICATION: for each table (`schema.table`, quoted as SQL names it), the
+ * transactions holding a write lock on it or on one of its partitions, and the snapshot's `xmax` and whether the server
+ * is a standby. Answers one JSON value. Read-only: `pg_locks` and the snapshot, no row of a table.
+ */
+export function joinedSql(names: readonly string[]): string {
+  return `WITH w AS MATERIALIZED (
+  SELECT r.relation, x.transactionid::text AS xid FROM pg_locks r
+  JOIN pg_locks x ON x.virtualtransaction = r.virtualtransaction AND x.locktype = 'transactionid'
+  WHERE r.locktype = 'relation' AND r.granted AND r.mode IN (${WRITE_LOCKS.map(lit).join(", ")})
+)
+SELECT json_build_object(
+  'standby', pg_is_in_recovery(),
+  'xmax', pg_snapshot_xmax(pg_current_snapshot())::text,
+  'tables', (SELECT json_object_agg(t.name, coalesce((SELECT json_agg(DISTINCT w.xid) FROM w
+      WHERE w.relation = to_regclass(t.name) OR w.relation IN (SELECT relid FROM pg_partition_tree(to_regclass(t.name)))), '[]'::json))
+    FROM unnest(ARRAY[${names.length ? names.map(lit).join(", ") : "NULL"}]::text[]) AS t(name) WHERE t.name IS NOT NULL)
+)::text`;
+}
+
+/** `joinedSql`'s answer: each table's wait, keyed by the name it was asked with */
+export function joinWaitsOf(text: string, since: number): Map<string, JoinWait> {
+  const a = JSON.parse(text) as { standby: boolean; xmax: string; tables: Record<string, string[]> | null };
+  if (typeof a.standby !== "boolean" || typeof a.xmax !== "string" || !/^\d+$/.test(a.xmax)) throw new Error(`the read of the tables that joined the publication answered ${text.slice(0, 200)}`);
+  return new Map(Object.entries(a.tables ?? {}).map(([name, xids]) => [name, { xids: [...xids].sort(), standby: a.standby, xmax: a.xmax, since, checkAt: since }]));
+}
+
+/** ONE CHECK OF THE JOINS STILL WAITED FOR: which of their transactions still hold their id's lock, the snapshot's
+ *  `xmin` now, and whether the server is a standby. One JSON value; read-only */
+export function openSql(xids: readonly string[]): string {
+  const wanted = xids.length ? `ARRAY[${xids.map(lit).join(", ")}]::text[]` : "ARRAY[]::text[]";
+  return `SELECT json_build_object(
+  'standby', pg_is_in_recovery(),
+  'xmin', pg_snapshot_xmin(pg_current_snapshot())::text,
+  'open', (SELECT coalesce(json_agg(DISTINCT transactionid::text), '[]'::json) FROM pg_locks WHERE locktype = 'transactionid' AND transactionid::text = ANY(${wanted}))
+)::text`;
+}
+
+/** what a check (`openSql`) found */
+export interface OpenNow { standby: boolean; xmin: string; open: ReadonlySet<string> }
+export function openNowOf(text: string): OpenNow {
+  const a = JSON.parse(text) as { standby: boolean; xmin: string; open: string[] };
+  if (typeof a.standby !== "boolean" || typeof a.xmin !== "string" || !/^\d+$/.test(a.xmin) || !Array.isArray(a.open)) throw new Error(`the check of the transactions open when tables joined the publication answered ${text.slice(0, 200)}`);
+  return { standby: a.standby, xmin: a.xmin, open: new Set(a.open) };
+}
+
+/**
+ * IS A JOIN'S WAIT OVER: none of the transactions that wrote the table before it joined still holds its id; and, where
+ * either read was on a standby (whose `pg_locks` has none of the primary's), every transaction running at the join's
+ * read is over by the snapshot (fail closed: a check that cannot tell is not over).
+ */
+export function joinWaitOver(w: JoinWait, now: OpenNow): boolean {
+  if (w.xids.some((x) => now.open.has(x))) return false;
+  return !(w.standby || now.standby) || BigInt(now.xmin) >= BigInt(w.xmax);
+}
+
+/** how long a join's wait waits before its next check: a quarter of how long it has waited, from 2 s to 30 s (each check
+ *  is a pass: a connection to the database, and one read of `pg_locks`) */
+export function joinRecheckMs(w: JoinWait, now: number): number {
+  return Math.min(30_000, Math.max(2_000, Math.round((now - w.since) / 4)));
+}

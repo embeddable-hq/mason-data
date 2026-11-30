@@ -7,7 +7,7 @@
  */
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
-import { columnListText, namedPublicationVerdict, type CopiedTable, type DescribedPublication } from "../src/duck/publication.ts";
+import { columnListText, joinRecheckMs, joinWaitOver, joinWaitsOf, joinedSql, namedPublicationVerdict, openNowOf, openSql, type CopiedTable, type DescribedPublication, type JoinWait } from "../src/duck/publication.ts";
 
 const COLUMNS: Record<string, string[]> = { "public.items": ["id", "v", "n", "note", "total"], "public.later": ["id", "v"], "public.audit": ["id", "at"] };
 
@@ -112,4 +112,44 @@ test("a column list carrying every synced column is accepted, and said with the 
   // a table refused for a gap is said by its refusal, never twice
   const gap = namedPublicationVerdict(described({ published: { "public.items": ["id", "note"], "public.later": ["id", "v"], "public.audit": ["id", "at"] }, columnLists: ["public.items"] }), [ITEMS, LATER]);
   assert.deepEqual(gap.listsColumns, []);
+});
+
+// ------------------------------------------------------------------ a table that joins a publication (issue 1212)
+
+const wait = (o: Partial<JoinWait> = {}): JoinWait => ({ xids: ["771"], standby: false, xmax: "770", since: 0, checkAt: 0, ...o });
+
+test("a join's wait is over once no transaction that held a write lock on the table just after it joined still holds its id", () => {
+  assert.equal(joinWaitOver(wait(), { standby: false, xmin: "772", open: new Set(["771"]) }), false, "still open, whatever the snapshot says");
+  assert.equal(joinWaitOver(wait(), { standby: false, xmin: "760", open: new Set(["780"]) }), true, "another transaction open is not waited for");
+  assert.equal(joinWaitOver(wait({ xids: [] }), { standby: false, xmin: "1", open: new Set() }), true, "no writer open at the join: over at once");
+  // an id at or past the join's xmax is still found by its lock (a snapshot's xmax is the last completed id plus one, so
+  // a transaction that took its id after it and wrote before the join is past it): the lock decides on a primary
+  assert.equal(joinWaitOver(wait({ xids: ["775"], xmax: "770" }), { standby: false, xmin: "776", open: new Set(["775"]) }), false);
+});
+
+test("on a standby, whose pg_locks holds none of the primary's, the snapshot decides: every transaction running at the join's read is over", () => {
+  assert.equal(joinWaitOver(wait({ standby: true, xids: [], xmax: "900" }), { standby: true, xmin: "899", open: new Set() }), false);
+  assert.equal(joinWaitOver(wait({ standby: true, xids: [], xmax: "900" }), { standby: true, xmin: "900", open: new Set() }), true);
+  // read on a primary, checked on a standby (another server answers now): fail closed, the snapshot too
+  assert.equal(joinWaitOver(wait({ xids: [], xmax: "900" }), { standby: true, xmin: "899", open: new Set() }), false);
+});
+
+test("the join's read and its check are read-only reads of pg_locks and the snapshot, answering JSON held to its shape", () => {
+  const sql = joinedSql(['"public"."o1"', `"billing"."In'voices"`]);
+  assert.doesNotMatch(sql, /\b(LOCK TABLE|pg_stat_activity|INSERT|UPDATE|DELETE|ALTER|CREATE)\b/i);
+  assert.ok(sql.includes(`'"billing"."In''voices"'`), "a name is a literal, its quote doubled");
+  assert.match(sql, /pg_partition_tree/, "a write to a partition locks the partition alone");
+  assert.ok(openSql(["771", "775"]).includes("transactionid::text = ANY(ARRAY['771', '775']::text[])"));
+  assert.doesNotThrow(() => openSql([]));
+  const w = joinWaitsOf(JSON.stringify({ standby: false, xmax: "770", tables: { '"public"."o1"': ["775", "771"] } }), 5);
+  assert.deepEqual(w.get('"public"."o1"'), { xids: ["771", "775"], standby: false, xmax: "770", since: 5, checkAt: 5 });
+  assert.throws(() => joinWaitsOf(JSON.stringify({ standby: "no", xmax: "770", tables: {} }), 0));
+  assert.throws(() => openNowOf(JSON.stringify({ standby: false, xmin: "x", open: [] })));
+  assert.deepEqual(openNowOf(JSON.stringify({ standby: false, xmin: "772", open: ["771"] })), { standby: false, xmin: "772", open: new Set(["771"]) });
+});
+
+test("a join's wait is checked again after a quarter of how long it has waited, from 2 s to 30 s", () => {
+  assert.equal(joinRecheckMs(wait({ since: 0 }), 1_000), 2_000);
+  assert.equal(joinRecheckMs(wait({ since: 0 }), 40_000), 10_000);
+  assert.equal(joinRecheckMs(wait({ since: 0 }), 3_600_000), 30_000);
 });
