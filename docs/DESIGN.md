@@ -5150,3 +5150,60 @@ median of 5 to 7 runs, every answer the same by a digest of its rows.
 
 The joins of two equal sides were written by hand with the key moved ("forced"), since the size rule keeps them. They
 show it saves nothing there, so the rule costs nothing.
+
+### The catalog's check of the tables (issue 1206, 2026-11-30)
+
+**Decision.** Before a table is served, the listener's catalog is asked whether it holds it (issue 1197). That check
+now starts nothing where the catalog's own facts decide it (`catalogVerdict`, src/api/postgres/catalog.ts). The facts
+are the types of pg_catalog, the ones a primary key or unique index takes, the ones that take a collation, and the
+collations. They belong to the catalog's Postgres build, so they ship as `catalog-facts.ts`, and a test holds that file
+to the catalog's own answer. Where the facts cannot tell, the catalog is started, and one boot finds every table it
+refuses. The DDL runs in one transaction, a savepoint a statement. A pass that left tables out is rolled back and run
+again without them, on the instance already booted. A check that fails serves no table it never saw held.
+
+**The options measured.** The issue named three. Each was built and timed on the same machine and data (below).
+- One boot finds every table refused. Kept. Alone, it leaves one start for every change of the tables: adding 10
+  tables still took 29.0 s against main's 32.6 s. It saves the most where tables are refused: 8 of them took 24.2 s
+  against 138.9 s.
+- The facts decide the check. Chosen: it removes the start from every change of tables of ordinary types. With it,
+  adding tables takes what it took with no check at all.
+- Every added table checked in one start. Not built. With the facts, a table of ordinary types needs no start to
+  batch. A type the catalog lacks costs one start the first time it is met. The catalog then says it lacks it (its
+  `to_regtype`), and every later check decides that type without a start.
+
+**Why the facts decide only what they can prove.** A table is decided held only when every statement
+`catalogDdlOwned` makes for it is one the catalog takes. Each column has a type the catalog has, with a typmod inside
+Postgres's limits, or an enum, a made type or citext that the DDL declares. Each key column has a type that a default
+btree operator class takes, as GetDefaultOpClass picks one. A foreign key joins two columns of one type. No name can
+meet one of the catalog's own, such as the primary key index `<table>_pkey` or citext's type. Every statement and every
+CREATE TABLE line is of a form these rules read (`covered`). A table is decided left out only when a column's type is
+one the catalog said it lacks. Anything else is a start. A start answers in the catalog's own words. A test holds every
+decision to a start of the catalog.
+
+**What it does not change.** A query on a synced table still waits while tables are added: the listener replaces its
+catalog when the tables change, and the next statement starts it again (`Server.schema`). This was so before issue
+1197, and the check adds nothing to it. At this machine's quieter load it was a slowest query of 6.3 to 7.5 s with the
+change, and 6.9 to 7.6 s with no check at all. A start that left a table out rolls its DDL back, so the OIDs the
+catalog gives its types after that are not those of a fresh boot. They are the same at every start of the same schema.
+
+**Measured.** Synthetic tables on Postgres 19.0, in a throwaway cluster: 10 tables of one row of `bigint`, `text`,
+`numeric(12,2)` and `timestamptz`, 9 of one `oid8` column, 40 of `bigint`, `varchar(40)` and `timestamptz`, and a
+`served` table of 100,000 rows. Each run is a fresh project in poll mode, timed from the command to every table synced
+and served (to every table decided, for tables the catalog refuses: `mason wait` ends at the first failure). "Starts" is
+the catalog starts its log says. Machine: 4 cores, 16 GiB, Node 26.13.1, shared with other sessions; load average 3
+to 9 for these runs. "No check" is main with the check turned off. "One boot" is this change without the facts.
+
+| case | main | no check | one boot | this change |
+|---|---|---|---|---|
+| `mason start` with 41 tables | 113.3 s, 41 starts | 14.1, 16.5 s | | 14.5, 14.6 s, no start |
+| adding 10 tables at once | 32.6 s, 10 starts | 3.9, 4.1 s | 29.0 s, 10 starts | 4.1, 9.5 s, no start |
+| adding 10 tables one at a time | 45.4 s, 10 starts | 17.9, 25.0 s | | 20.1, 22.1 s, no start |
+| adding 8 tables the catalog refuses | 138.9 s, 8 starts | | 24.2 s, 8 starts | 8.8 s, 1 start |
+| `mason start` with 9 tables it refuses, and 1 more | 183.8 s, 10 starts | | 31.1 s, 10 starts | 11.6 s, 1 start |
+| its first query after that | 3.5 s | | 3.6 s | 4.0 s |
+| adding 10 tables while a session queries `served` | 34.2 s | 6.4, 7.6 s | | 5.0, 8.7 s |
+| the slowest of those queries | 8.1 s, 10 of 43 over 1 s | 6.9, 7.6 s, 2 of 24 | | 6.3, 7.5 s, 2 of 23 or 24 |
+
+The same runs earlier the same day, under a load average of 8 to 25, kept the order: adding 10 tables took 82.8 s on
+main and 8.2 s with the change; 8 refused tables took 506.1 s, 128.2 s with one boot, and 19.9 s; a start with 9
+refused took 595 to 617 s, 124.6 s and 11.4 s. A query issued while tables were added waited up to 29 s on main.
