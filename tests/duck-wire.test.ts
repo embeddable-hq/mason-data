@@ -9926,14 +9926,35 @@ test("issue 1008, the fifth review of PR 1100: a one-row item's ON that reads an
   const c = await client();
   try {
     const one = "(SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0)";
-    assert.deepEqual(await unlike(c, [
-      // (an outer column no FROM name of the subquery shadows is read as it is)
-      [`SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON label = 'one' CROSS JOIN nx_a a2 LIMIT 1) FROM nx_a a ORDER BY 1, 2`, "ordered"],
-    ]), []);
     await refusedNullExtended(c, [
       `SELECT a.id, (SELECT x::text FROM nx_c AS a LEFT JOIN ${one} x ON label = 'one' CROSS JOIN nx_a a2 LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
       `SELECT a.id, (SELECT x::text FROM nx_c AS a LEFT JOIN ${one} x ON a.v = 'c1' AND label = 'one' CROSS JOIN nx_a a2 LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
       `SELECT a.id, (SELECT x::text FROM nx_c AS a LEFT JOIN ${one} x ON EXISTS (SELECT 1 WHERE label = 'one') CROSS JOIN nx_a a2 LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+    ]);
+  } finally { await c.end(); }
+});
+
+// THE SIXTH REVIEW OF PR 1100: an outer column the ON read again names is read under a name the subquery's own FROM may
+// give another item (a later item `AS a`, a function named as the outer one), whichever way it is written. The owner's
+// decision: an ON read again that reads any column of an outer query is refused by name; and one that reads a column of
+// its own query a subquery of it hides, too (DuckDB's 42804)
+test("issue 1008, the sixth review of PR 1100: a one-row item's ON that reads any column of an outer query, or one of its own a subquery of it hides, is refused", async () => {
+  const c = await client();
+  try {
+    const one = "(SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0)";
+    assert.deepEqual(await unlike(c, [
+      // (an ON of the subquery's own columns is answered as before)
+      [`SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON c.v = 'c1' WHERE c.id = 1) FROM nx_a a ORDER BY 1, 2`, "ordered"],
+    ]), []);
+    await refusedNullExtended(c, [
+      `SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON label = 'one' CROSS JOIN nx_a a2 LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+      `SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON a.label = 'one' CROSS JOIN nx_b AS a LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+      `SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON EXISTS (SELECT 1 WHERE a.label = 'one') CROSS JOIN nx_b AS a LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+      `SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON a.label = 'one', (SELECT 2 AS label) AS a LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+      `SELECT a.id, (WITH w AS ${one} SELECT w::text FROM nx_c c LEFT JOIN w ON a.label = 'one' CROSS JOIN nx_b AS a LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+      `SELECT a.id, (SELECT row_to_json(x)::text FROM nx_c c LEFT JOIN ${one} x ON a.label = 'one' CROSS JOIN nx_b AS a LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
+      `SELECT generate_series, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON generate_series = 1 CROSS JOIN generate_series(5, 5) LIMIT 1) FROM generate_series(1, 4) ORDER BY 1, 2`,
+      `SELECT a.id, x::text FROM nx_a a LEFT JOIN ${one} x ON EXISTS (SELECT 1 FROM nx_c AS a WHERE label = 'one') CROSS JOIN (SELECT 2 AS label) z ORDER BY 1, 2`,
     ]);
   } finally { await c.end(); }
 });

@@ -9,10 +9,13 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   whose every column may be NULL in a matched row is now refused by name, since Mason cannot tell its unmatched rows.
   Select its primary key too, or name its columns. Such a subquery is still answered where no row can be left
   unmatched, as Postgres decides it. That is a WHERE or an inner join above that is never true for an unmatched row,
-  such as `WHERE d.v = 'x' OR d.v = 'y'`, `JOIN o ON o.id = d.a_id` or `WHERE EXISTS (…)`. A subquery that gives one
-  row is answered too when it is joined `ON true`. It is also answered in a LEFT or RIGHT JOIN on a condition that reads
-  none of its columns and calls no volatile function such as `random()`, for example `ON a.id = 1`. In a FULL JOIN on
-  any other condition, it is refused by name.
+  such as `WHERE d.v = 'x' OR d.v = 'y'`, `JOIN o ON o.id = d.a_id` or `WHERE EXISTS (…)`.
+  - A subquery that gives one row is answered when it is joined `ON true`, in any join.
+  - It is also answered in a LEFT or RIGHT JOIN on another condition, such as `ON a.id = 1`, when that condition meets
+    three rules. It reads none of the subquery's columns. It reads no column of a query outside the one it is in. It
+    calls no volatile function, such as `random()`.
+  - Any other one-row subquery is refused by name: in a FULL JOIN on a condition other than `true`, or on a condition
+    that breaks one of the three rules.
 - **The whole row of a subquery that names two columns alike now reads each column.** In
   `(SELECT v AS id, a_id, id FROM d) x`, `x::text` and `row_to_json(x)` read the first `id` twice. Now each column
   reads its own value, as in Postgres.
