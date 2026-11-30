@@ -62,7 +62,9 @@ const table = (name: string, rows = 10, columns = [column("id")]): AddedTable =>
 // a source nothing listens on: never reached, the sync is stopped before anything would connect
 const source = { url: "postgresql://x@127.0.0.1:1/x", remote: false, host: "127.0.0.1", port: 1, database: "x", user: "x", password: "", sslmode: "disable" } as unknown as Source;
 
-type Started = { mode: SyncMode; replication?: SyncReplication; seed: (run: (sql: string) => Promise<unknown>) => Promise<void>; tables: AddedTable[] };
+type Started = { mode: SyncMode; replication?: SyncReplication; seed: (run: (sql: string) => Promise<unknown>) => Promise<void>; tables: AddedTable[];
+  /** more of the Sync's options (a test's timings) */
+  options?: Record<string, unknown> };
 
 /** the line a Sync over `file` logs when its tables are set, after `seed` wrote its ledger */
 function startLine(t: Started): Promise<string[]> {
@@ -77,7 +79,7 @@ async function withSync<T>(t: Started, use: (sync: SyncClass, logged: string[], 
   try {
     const events: SyncEventInput[] = [];
     const open = async (log: (l: string) => void, onEvent: (e: SyncEventInput) => void = () => undefined): Promise<SyncClass> => {
-      const s = new Sync(store, source, "x", log, 5_000, t.mode, t.replication ?? null, { onEvent });
+      const s = new Sync(store, source, "x", log, 5_000, t.mode, t.replication ?? null, { ...t.options, onEvent });
       await s.open();
       return s;
     };
@@ -670,30 +672,53 @@ test("ten tables of ordinary types added one at a time are each served with no s
   } finally { await catalog.stop(); }
 });
 
-test("a check of the tables that fails serves no table it never saw held, says why on its line, and keeps serving the ones it held (issue 1206)", async () => {
+test("a check of the tables that fails serves no table it never saw held, says why on its line, keeps serving the ones it held, and is made again on its own until it answers (issue 1206)", { timeout: 60_000 }, async () => {
   await withSync({
-    mode: "poll", tables: [table("a")],
+    mode: "poll", tables: [table("a")], options: { catalogRetryMs: 1_000 },
     seed: async (run) => { for (const n of ["a", "b"]) { await run(copied(n)); await run(polled(n)); } },
-  }, async (sync) => {
-    let fails = false;
+  }, async (sync, logged) => {
+    // a running sync, its passes held (they would reach for a source there is none of): only the check's own schedule runs
+    const inner = sync as unknown as { stopped: boolean; kick: () => void };
+    inner.kick = () => undefined;
+    inner.stopped = false;
+    let fails = false, checks = 0;
     const use = (sync as unknown as { useCatalogProbe: (p: (s: PgSchema) => Promise<ReadonlyMap<string, string>>) => Promise<void> }).useCatalogProbe;
-    await use.call(sync, async () => { if (fails) throw new Error("the catalog could not start: its worker exited"); return new Map(); });
+    await use.call(sync, async () => { checks++; if (fails) throw new Error("the catalog could not start: its worker exited"); return new Map(); });
     assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a"]);
-    // FAIL CLOSED: the check cannot tell, so the table added is not served; the one held before still is
-    fails = true;
-    await sync.setTables([table("a"), table("b")]);
-    assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a"]);
-    const state = new Map(sync.state().map((s) => [s.source, s]));
-    assert.equal(syncStateOf(state.get("public.a")), "synced");
-    assert.equal(state.get("public.b")?.error, "it is not served: the catalog could not check it yet (the catalog could not start: its worker exited). It is checked again at the next rebuild of the catalog");
-    assert.equal(syncStateOf(state.get("public.b")), "failed");
-    // the next rebuild checks it again, and serves it
-    fails = false;
-    await sync.setTables([table("a"), table("b")]);
-    assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a", "b"]);
-    assert.equal(sync.state().find((s) => s.source === "public.b")?.error, null);
+    try {
+      // FAIL CLOSED: the check cannot tell, so the table added is not served; the one held before still is
+      fails = true;
+      await sync.setTables([table("a"), table("b")]);
+      assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a"]);
+      const state = new Map(sync.state().map((s) => [s.source, s]));
+      assert.equal(syncStateOf(state.get("public.a")), "synced");
+      assert.equal(state.get("public.b")?.error, "it is not served: the catalog could not check it yet (the catalog could not start: its worker exited). Mason checks it again in 1 s");
+      assert.equal(syncStateOf(state.get("public.b")), "failed");
+      // made again on its own, nothing else rebuilding the catalog (a sync: off table's add): still failing, it waits twice as long
+      const at = checks;
+      await until(() => checks > at, 10_000);
+      await until(() => logged.some((l) => l.includes("it is checked again in 2 s")), 10_000);
+      assert.match(sync.state().find((s) => s.source === "public.b")?.error ?? "", /Mason checks it again in 2 s$/);
+      // and once the catalog answers, it serves the table, with no change of the tables to set it off
+      fails = false;
+      await until(() => sync.schema().tables.length === 2, 15_000);
+      assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a", "b"]);
+      assert.equal(sync.state().find((s) => s.source === "public.b")?.error, null);
+    } finally {
+      inner.stopped = true;
+      await sync.stop();
+    }
   });
 });
+
+/** waits until `done` holds, checked every 50 ms, failing past `ms` */
+async function until(done: () => boolean, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > end) throw new Error(`not done within ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
 
 test("a table whose entry the run cannot take is held alone: not synced, its synced data served, its line saying why; the others kept current, and it is let go once its entry is fixed (issue 1074)", async () => {
   const why = "public.b is not synced: mason/sources/app.yml: tables.b.columns: public.b has no column x. Mason holds the table and serves its synced data as it was.";

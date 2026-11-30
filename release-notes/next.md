@@ -58,4 +58,4 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   - This check does not slow Mason down. Adding tables, and a query on a synced table while they are added, take about
     as long as in the last release. Many tables Mason cannot serve are found in one check, not one after another. If
     the check itself cannot be made, a table it has not checked is not served, and its line in `mason status` says
-    why.
+    why. Mason checks again by itself, soon after, until the check can be made.

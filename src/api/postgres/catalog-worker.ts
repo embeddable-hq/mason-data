@@ -8,7 +8,7 @@
  * Messages in: `{ id, op: "init", statements, owners?, optional? }` (start PGlite and run the DDL; a refused statement
  * of no table fails it, the reply naming it, with its place in `statements` as `at` and the catalog's words as
  * `reason`; a refused statement of a table (its `owners`) leaves those tables out, every one found in ONE pass, and the
- * instance stays booted for the next try (`booted`); the reply names the optional statements refused),
+ * instance is closed for the next try to boot afresh; the reply names the optional statements refused),
  * `{ id, op: "raw", bytes, at? }` (frontend protocol bytes in, backend bytes out; `at`: the instant the FIRST message
  * runs at, in microseconds since the epoch, `pinnedClock`), `{ id, op: "query", sql }` (rows as
  * objects, for the server's own lookups and the tests), `{ id, op: "close" }`. Every reply carries the id:
@@ -41,9 +41,6 @@ class DdlRefused extends Error {
   }
 }
 let db: PGlite | null = null;
-/** an instance booted whose DDL is not applied (a try that left tables out rolled it back): the next `init` uses it, so
- *  a table the catalog refuses costs a pass of the DDL, never another boot (issue 1206: N + 1 boots for N tables refused) */
-let booted: PGlite | null = null;
 
 /**
  * THE CATALOG'S CLOCK IS THE SESSION'S TRANSACTION'S (GitHub issue 253, review r3 of PR 333): `bytes`' first message
@@ -96,13 +93,13 @@ port.on("message", (m: Request) => {
       switch (m.op) {
         case "init": {
           // citext bundled: a copied citext column is declared as itself (catalog.ts `catalogDdl`)
-          const instance = booted ?? new PGlite({ extensions: { citext } });
-          booted = null;
+          const instance = new PGlite({ extensions: { citext } });
           await instance.waitReady;
           // ONE PASS FINDS EVERY TABLE THE CATALOG REFUSES (issue 1206): the DDL runs in one transaction, each statement
           // under a savepoint. A refused statement of a table leaves its tables out (no statement they own runs after
           // it), and the pass goes on. With any left out, the pass is rolled back and the caller tries again without them
-          // (a foreign key to one is a comment then: catalog.ts `catalogDdlOwned`), on this instance, booted once
+          // (a foreign key to one is a comment then: catalog.ts `catalogDdlOwned`), on an instance booted afresh: the pass
+          // rolled back still took OIDs, and a start of the same tables gives each the OIDs a fresh boot gives
           const left = new Map<string, { at: number; reason: string }>();
           await instance.exec("BEGIN");
           for (const [at, statement] of m.statements.entries()) {
@@ -129,7 +126,7 @@ port.on("message", (m: Request) => {
           }
           if (left.size > 0) {
             await instance.exec("ROLLBACK");
-            booted = instance;
+            await instance.close();
             port.postMessage({ id: m.id, ok: true, leftOut: [...left].map(([table, r]) => ({ table, ...r })) });
             return;
           }
@@ -167,9 +164,8 @@ port.on("message", (m: Request) => {
           return;
         }
         case "close": {
-          const instance = db ?? booted;
+          const instance = db;
           db = null;
-          booted = null;
           if (instance !== null) await instance.close();
           port.postMessage({ id: m.id, ok: true });
           return;

@@ -681,28 +681,60 @@ const utf8Bytes = (s: string): number => Buffer.byteLength(s, "utf8");
  * changed, ~2 s, and N + 1 of them for N tables refused, added 24 s to adding 10 tables). The answer `PgCatalog.probe`
  * gives, from the catalog's own facts (`CatalogFacts`) and the types it said it lacks (`missing`, its `to_regtype` of a
  * table it refused), or null when they cannot tell, and the catalog is started to ask it. FAIL CLOSED: a table is
- * decided held only when every statement `catalogDdlOwned` makes for it is one the catalog takes, and decided left out
- * only when a column's type is one the catalog said it lacks. Anything else (a type or a typmod it does not know, a key
- * no btree operator class takes, a name one of the catalog's own may take) is null. Its rules follow
- * `catalogDdlOwned`'s statements, and tests/postgres-api/catalog.test.ts holds each decision to a start of the catalog.
+ * decided held only where its rules prove what a start would do, and decided left out only when a column's type is one
+ * the catalog said it lacks. Anything they do not cover is null: a type or a typmod the catalog does not know, an
+ * extension's type its DDL may not create, a key or a foreign key that a collation decides, a key no btree operator class
+ * takes, a name Postgres reserves, cuts or gives its own objects. Its rules follow `catalogDdlOwned`'s statements, and
+ * tests/postgres-api/catalog.test.ts holds each decision of some 200 shapes to the catalog's own answer (the review of
+ * PR 1221 found 24 where the first rules said held and a start refused).
  */
 export function catalogVerdict(schema: PgSchema, facts: CatalogFacts, missing: ReadonlySet<string>): ReadonlyMap<string, string> | null {
-  // the types the DDL declares itself (an enum, a type a database made), by name
-  const declared = new Set(schema.tables.flatMap((t) => t.columns.flatMap((c) =>
-    c.spelled === undefined ? [] : c.made !== undefined ? [typeNameParts(madeTypeName(c.spelled)).name] : c.enumLabels !== undefined ? [typeNameParts(c.spelled.replace(/\[\]$/, "")).name] : [])));
-  const known = (text: string): boolean => { const p = withoutTypmod(text); return p !== null && (facts.types.has(p) || p === "citext" || p === "citext[]"); };
+  // the types the DDL declares itself (an enum, a type a database made), by spelling: one kind a spelling, one spelling a
+  // name, and never a name one of the catalog's types has, citext's, or `cstring` and `text`, which the DDL writes bare
+  const spellings = new Map<string, "enum" | "made">();
+  for (const t of schema.tables) for (const c of t.columns) {
+    if (c.made === undefined && c.enumLabels === undefined) continue;
+    if (c.spelled === undefined) return null;
+    const base = c.made !== undefined ? madeTypeName(c.spelled) : c.spelled.replace(/\[\]$/, "");
+    const kind = c.made !== undefined ? "made" : "enum";
+    if ((spellings.get(base) ?? kind) !== kind) return null;
+    spellings.set(base, kind);
+  }
+  const declared = new Set([...spellings.keys()].map((s) => typeNameParts(s).name));
+  if (declared.size !== spellings.size) return null;
+  for (const n of declared) {
+    if (!nameOk(n) || n.startsWith("_") || facts.types.has(n) || facts.types.has(`"${n}"`) || ["cstring", "text", "citext"].includes(n)) return null;
+  }
+  // citext's array is the catalog's only where its DDL makes the extension: for a column of citext itself
+  const citextIn = (s: PgSchema): boolean => s.tables.some((t) => t.columns.some((c) => c.made === undefined && c.enumLabels === undefined && c.spelled === "citext"));
+  const knownIn = (s: PgSchema) => (text: string): boolean => {
+    const p = withoutTypmod(text);
+    return p !== null && (facts.types.has(p) || p === "citext" || (p === "citext[]" && citextIn(s)));
+  };
   // LEFT OUT: a column of a type the catalog said it lacks, and no other column of a type it does not know (whose name
   // the reason would leave unsaid)
   const left = new Map<string, string>();
+  const knownAll = knownIn(schema);
   for (const t of schema.tables) {
     const own = t.columns.flatMap((c) => ownTypeOf(c) ?? []);
     if (!own.some((x) => missing.has(x))) continue;
-    if (!own.every((x) => missing.has(x) || known(x)) || own.some((x) => missing.has(x) && declared.has(typeNameParts(x.replace(/\[\]$/, "")).name))) return null;
+    if (!own.every((x) => missing.has(x) || knownAll(x)) || own.some((x) => missing.has(x) && declared.has(typeNameParts(x.replace(/\[\]$/, "")).name))) return null;
     left.set(tableKey(t), leftOutReason(t, "", missing));
   }
   const kept = withoutTables(schema, new Set(left.keys()));
+  const known = knownIn(kept);
   return covered(kept) && kept.tables.every((t) => holds(kept, t, facts, declared, known)) ? left : null;
 }
+
+/** a name Postgres keeps as it is written: one byte at least, at most 63 (NAMEDATALEN; a longer one is cut, and two
+ *  names cut alike are one), and no NUL, which no message can carry */
+const nameOk = (name: string): boolean => name.length > 0 && utf8Bytes(name) <= 63 && !name.includes("\u0000");
+
+/** the columns every table has, whose names a column may not take */
+const SYSTEM_COLUMNS: ReadonlySet<string> = new Set(["tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"]);
+
+/** a schema the DDL may not make, or make anything in: Postgres's own */
+const reservedSchema = (s: string | null): boolean => s !== null && (s.replace(/^"|"$/g, "").startsWith("pg_") || s.replace(/^"|"$/g, "") === "information_schema");
 
 /** the statements `catalogVerdict`'s rules know, by their form: any other `catalogDdlOwned` makes is a start's to judge */
 const STATEMENT_FORMS: readonly RegExp[] = [
@@ -736,23 +768,27 @@ function covered(schema: PgSchema): boolean {
   });
 }
 
-/** whether every statement `catalogDdlOwned` makes for `t` is one the catalog takes (`catalogVerdict`) */
+/** whether every statement `catalogDdlOwned` makes for `t` is one the catalog takes, by rules that prove it
+ *  (`catalogVerdict`); false is a start's to judge */
 function holds(schema: PgSchema, t: PgTable, facts: CatalogFacts, declared: ReadonlySet<string>, known: (text: string) => boolean): boolean {
   const schemaOf = (x: Pick<PgTable, "schema">): string => x.schema ?? "public";
   const here = schema.tables.filter((x) => schemaOf(x) === schemaOf(t));
-  // NAMES: a schema Postgres reserves; a table whose row type an enum, a made type or citext takes; a relation's name the
-  // catalog's own primary key index may take (`<table>_pkey`), or one name for two relations of a schema
-  if (schemaOf(t).startsWith("pg_") || declared.has(t.name) || ["citext", "_citext"].includes(t.name)) return false;
+  // NAMES: each one Postgres keeps as written (no NUL anywhere: a comment's or a label's neither); a schema Postgres
+  // reserves; a table whose row type an enum, a made type or citext takes; a relation's name the catalog's own primary
+  // key index may take (`<table>_pkey`), or one name for two relations of a schema; a constraint's name one of its own
+  // may take (`<table>_<column>_fkey`, and Postgres 18's `<table>_<column>_not_null`)
+  if (JSON.stringify(t).includes("\\u0000") || !nameOk(schemaOf(t)) || !nameOk(t.name)) return false;
+  if (reservedSchema(schemaOf(t)) || declared.has(t.name) || ["citext", "_citext"].includes(t.name)) return false;
   const relations = here.flatMap((x) => [x.name, ...(x.uniqueKeys ?? []).map((u) => u.name)]);
-  if (new Set(relations).size !== relations.length || relations.some((n) => /_pkey\d*$/.test(n))) return false;
-  if ((t.uniqueKeys ?? []).some((u) => /_fkey\d*$/.test(u.name))) return false;
+  if (new Set(relations).size !== relations.length || relations.some((n) => !nameOk(n) || /_pkey\d*$/.test(n))) return false;
+  if ((t.uniqueKeys ?? []).some((u) => /_(fkey|not_null)\d*$/.test(u.name))) return false;
   // a schema the DDL makes for a type it declares, or for a column's collation
-  const reserved = (s: string | null): boolean => s !== null && s.replace(/^"/, "").startsWith("pg_");
-  if (t.columns.some((c) => (c.made !== undefined || c.enumLabels !== undefined) && reserved(typeNameParts(c.spelled ?? "").schema))) return false;
-  if (t.columns.some((c) => c.collation !== undefined && c.collation.schema !== "pg_catalog" && reserved(c.collation.schema))) return false;
-  // COLUMNS: one name each, no more than Postgres takes, each of a type the catalog has or the DDL declares
+  if (t.columns.some((c) => (c.made !== undefined || c.enumLabels !== undefined) && reservedSchema(typeNameParts(c.spelled ?? "").schema))) return false;
+  if (t.columns.some((c) => c.collation !== undefined && (!nameOk(c.collation.schema) || !nameOk(c.collation.name) || (c.collation.schema !== "pg_catalog" && reservedSchema(c.collation.schema))))) return false;
+  // COLUMNS: one name each, none a system column's, no more than Postgres takes, each of a type the catalog has or the
+  // DDL declares
   const names = t.columns.map((c) => c.name);
-  if (new Set(names).size !== names.length || names.length > 1600) return false;
+  if (new Set(names).size !== names.length || names.length > 1600 || names.some((n) => !nameOk(n) || SYSTEM_COLUMNS.has(n))) return false;
   const collations = new Set(declaredCollations(schema).map((c) => collationKey(c.schema, c.name)));
   for (const c of t.columns) {
     if (c.made !== undefined) { if (c.collation !== undefined || c.spelled === undefined) return false; continue; }
@@ -769,20 +805,22 @@ function holds(schema: PgSchema, t: PgTable, facts: CatalogFacts, declared: Read
       if (!facts.collations.has(key) && !collations.has(key)) return false;
     }
   }
-  // KEYS: each column of the table, of a type a default btree operator class takes (an enum's, citext's, or one of the
-  // catalog's own); the same type on both sides of a foreign key
+  // KEYS: each column of the table once, 32 at most (an index's), none under a collation of its own (whose locale an index
+  // opens, and whose determinism a foreign key must share), each of a type a default btree operator class takes (an
+  // enum's, citext's, or one of the catalog's own); the same type on both sides of a foreign key
   const byName = new Map(t.columns.map((c) => [c.name, c]));
   const keyType = (table: PgTable, name: string): string | null => {
     const c = table.columns.find((x) => x.name === name);
-    if (c === undefined || c.made !== undefined) return null;
+    if (c === undefined || c.made !== undefined || c.collation !== undefined) return null;
     if (c.enumLabels !== undefined) return c.spelled !== undefined && !c.spelled.endsWith("[]") ? c.spelled : null;
     const plain = withoutTypmod(ownTypeOf(c)!);
     if (plain === null || !(facts.btree.has(plain) || plain === "citext")) return null;
     // its typmod off (character varying(20) and character varying(40) are one type to an equality)
     return plain;
   };
-  if (!t.primaryKey.every((k) => keyType(t, k) !== null)) return false;
-  if (!(t.uniqueKeys ?? []).every((u) => u.columns.every((k) => keyType(t, k) !== null))) return false;
+  const keyOk = (columns: readonly string[]): boolean => columns.length >= 1 && columns.length <= 32 && new Set(columns).size === columns.length && columns.every((k) => keyType(t, k) !== null);
+  if (t.primaryKey.length > 0 && !keyOk(t.primaryKey)) return false;
+  if (!(t.uniqueKeys ?? []).every((u) => keyOk(u.columns))) return false;
   for (const join of t.joins) {
     if (!isForeignKey(schema, t, join) || !byName.has(join.on[0])) continue;
     const target = joinTarget(schema, join.table)!;
@@ -980,12 +1018,14 @@ export class PgCatalog {
     // `oid8` from Postgres 19, refused the start, and every statement of every session failed). The tables a refused
     // statement belongs to (`catalogDdlOwned`) are left out and said, and the start is tried again without them. Each
     // try leaves out one table at least, so it ends. A refused statement of no table is the start's failure, as before.
-    // ONE BOOT FOR ALL OF THEM (issue 1206: a boot for each table refused, ~2 s each): the worker finds every table
-    // refused in one pass of the DDL and rolls it back, and the next try runs on the instance it already booted
+    // ONE PASS FINDS ALL OF THEM (issue 1206: a boot for each table refused, ~2 s each): the worker finds every table
+    // refused in one pass of the DDL and rolls it back, and the next try boots afresh, so a start that leaves tables out
+    // takes two boots, not one a table. Never the same instance: the pass rolled back took OIDs, and a start of the tables
+    // served gives each the OIDs a fresh boot of them gives (a driver caches a type's OID by its data source)
     const asked = this.#schema;
     let schema = asked;
     const refusedBy = new Map<string, string>();
-    const db = new CatalogWorker();
+    let db = new CatalogWorker();
     for (;;) {
       const owned = catalogDdlOwned(schema);
       let started: Extract<Reply, { ok: true }>;
@@ -1006,9 +1046,11 @@ export class PgCatalog {
       }
       for (const l of left) if (!refusedBy.has(l.table)) refusedBy.set(l.table, l.reason);
       schema = withoutTables(schema, new Set(left.map((l) => l.table)));
+      await db.terminate();
+      db = new CatalogWorker();
     }
     this.#db = db;
-    await this.#leaveOut(db, asked, refusedBy);
+    await this.#leaveOut(db, asked, refusedBy, schema);
     this.#log(`catalog: PGlite started in ${Date.now() - t0} ms with ${schema.tables.length} table(s)${roles.size > 0 ? ` and ${roles.size} role(s)` : ""}`);
     this.#touch();
     return db;
@@ -1024,7 +1066,7 @@ export class PgCatalog {
 
   /** the tables a start left out (`#ensureStarted`), each said once a schema in a person's words (`leftOutReason`). The
    *  types the catalog lacks are asked of the instance just started, in one query over every column of theirs. */
-  async #leaveOut(db: CatalogWorker, asked: PgSchema, refusedBy: ReadonlyMap<string, string>): Promise<void> {
+  async #leaveOut(db: CatalogWorker, asked: PgSchema, refusedBy: ReadonlyMap<string, string>, served: PgSchema): Promise<void> {
     const left = new Map<string, string>();
     if (refusedBy.size > 0) {
       const tables = asked.tables.filter((t) => refusedBy.has(tableKey(t)));
@@ -1033,14 +1075,24 @@ export class PgCatalog {
       try {
         const reply = await this.#ask(db, { op: "query", sql: `SELECT t FROM unnest(ARRAY[${types.map(literal).join(", ")}]::text[]) AS t WHERE pg_catalog.to_regtype(t) IS NULL` }, "a query");
         missing = new Set((reply.rows ?? []).map((r) => String(r["t"])));
-        // what `probe` decides by from now on, without a start (`catalogVerdict`)
-        for (const t of missing) this.#missing.add(t);
+        // what `probe` decides by from now on, without a start (`catalogVerdict`): only a type of the catalog's build, a
+        // plain name (its array's too) no DDL of Mason's declares, never one a schema's DDL may make (citext's, a table's
+        // row type, an enum's), which another schema has (the review of PR 1221: citext learnt so refused every citext
+        // table after it for the run)
+        const own = new Set(asked.tables.flatMap((t) => [t.name, ...t.columns.flatMap((c) => c.spelled !== undefined && ownTypeOf(c) === null ? [typeNameParts(c.spelled.replace(/\[\]$/, "")).name] : [])]));
+        for (const t of missing) if (/^[a-z_][a-z0-9_]*(\[\])?$/.test(t) && !/^citext(\[\])?$/.test(t) && !own.has(t.replace(/\[\]$/, ""))) this.#missing.add(t);
       } catch (e) {
         // the reason is then the catalog's own words, which name the type too
         this.#log(`catalog: the types it lacks could not be read: ${errorMessage(e)}`);
       }
+      // CITEXT IS NO TYPE THE CATALOG LACKS where the table would have its extension: a column of citext makes it, the
+      // table's own or one served beside it, though the instance asked made none (the review of PR 1221: a table of citext
+      // beside one of oid8 was told to leave out its citext column too). Its array is missing only with neither
+      const citextOf = (s: { columns: PgTable["columns"] }): boolean => s.columns.some((c) => ownTypeOf(c) === "citext");
+      const servedCitext = served.tables.some(citextOf);
       for (const t of tables) {
-        const why = leftOutReason(t, refusedBy.get(tableKey(t))!, missing);
+        const lacks = new Set([...missing].filter((x) => x !== "citext" && !(x === "citext[]" && (servedCitext || citextOf(t)))));
+        const why = leftOutReason(t, refusedBy.get(tableKey(t))!, lacks);
         left.set(tableKey(t), why);
         this.#tell(tableKey(t), why);
       }

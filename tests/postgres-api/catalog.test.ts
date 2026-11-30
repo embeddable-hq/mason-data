@@ -447,16 +447,24 @@ async function boots<T>(work: () => Promise<T>): Promise<[T, number]> {
 }
 
 test("one start of the catalog finds every table it refuses, never a boot for each (issue 1206)", async () => {
-  // four tables the catalog refuses, beside tables it holds: one boot, as a start with none. Under a role granted every
-  // table, those refused included, as `tables: all` resolves (the run's review: a grant on a table left out failed the start)
+  // four tables the catalog refuses, beside tables it holds: one pass finds them all, and one boot more starts the rest.
+  // Under a role granted every table, those refused included, as `tables: all` resolves (the run's review: a grant on a
+  // table left out failed the start)
   const lines: string[] = [];
   const tables = [orders, oid8Table("odd0"), customers, oid8Table("odd1"), regions, oid8Table("odd2", "stats"), oid8Table("odd3")];
   const everything = new Map([["everything", grants("everything", tables.map((t) => [`${t.schema ?? "public"}.${t.name}`, "all"]))]]);
   const own = new PgCatalog({ database: "shop", tables }, { log: (l: string) => lines.push(l), roles: everything } as never);
+  // the OIDs a start gives the tables: those of a fresh start of the tables it serves (the review of PR 1221: a pass
+  // rolled back took OIDs, and a driver caches a type's OID by its data source)
+  const oids = "SELECT relname, oid::int FROM pg_class WHERE relname IN ('orders', 'customers', 'regions') ORDER BY 1";
+  const served = new PgCatalog({ database: "shop", tables: [orders, customers, regions] }, { log: () => undefined, roles: everything } as never);
+  let fresh: unknown;
+  try { fresh = rowsOf(await served.run(simpleQuery(oids))); } finally { await served.stop(); }
   try {
-    const [served, booted] = await boots(() => own.run(simpleQuery("SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM regions)")));
-    assert.deepEqual(rowsOf(served), [["0", "0"]]);
-    assert.equal(booted, 1, "one boot for the start, whatever it left out");
+    const [answered, booted] = await boots(() => own.run(simpleQuery("SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM regions)")));
+    assert.deepEqual(rowsOf(answered), [["0", "0"]]);
+    assert.equal(booted, 2, "a pass that finds every table refused, then a boot without them, whatever it left out");
+    assert.deepEqual(rowsOf(await own.run(simpleQuery(oids))), fresh, "the OIDs of a fresh start of the tables served");
     assert.deepEqual([...own.leftOut], [["public.odd0", oid8Why], ["public.odd1", oid8Why], ["stats.odd2", oid8Why], ["public.odd3", oid8Why]]);
     // what it holds is what a start of those tables alone holds: the foreign keys between them too, and nothing of a table left out
     assert.deepEqual(rowsOf(await own.run(simpleQuery("SELECT conname FROM pg_constraint WHERE contype = 'f' ORDER BY 1"))), [["orders_customer_id_fkey"], ["orders_referrer_id_fkey"], ["orders_region_code_fkey"]]);
@@ -464,9 +472,10 @@ test("one start of the catalog finds every table it refuses, never a boot for ea
     // the schema served without them is the one it holds: the listener, given it, starts no second instance
     assert.equal(own.holds({ database: "shop", tables: [orders, customers, regions] }), true);
     assert.equal(own.holds({ database: "shop", tables: [orders, regions] }), false);
-    // a start of no table refused after one that refused: still one boot each
+    // started again (an idle stop): the same two boots, the same OIDs
     await own.stop();
-    assert.equal((await boots(() => own.run(simpleQuery("SELECT 1"))))[1], 1);
+    assert.equal((await boots(() => own.run(simpleQuery("SELECT 1"))))[1], 2);
+    assert.deepEqual(rowsOf(await own.run(simpleQuery(oids))), fresh);
     assert.equal(lines.filter((l) => l.includes("is left out")).length, 4, "each said once");
   } finally { await own.stop(); }
 });
@@ -518,7 +527,7 @@ test("a check of the tables the catalog's facts decide starts no catalog, and wh
     // a type the catalog does not know: a start, which learns that it lacks it; then decided without one
     assert.equal(verdict({ ...all, tables: [...all.tables, oid8Table("odd")] }, facts, new Set()), null);
     const [learnt, learntBoots] = await boots(() => own.probe({ ...all, tables: [...all.tables, oid8Table("odd")] }));
-    assert.deepEqual([[...learnt], learntBoots], [[["public.odd", oid8Why]], 1]);
+    assert.deepEqual([[...learnt], learntBoots], [[["public.odd", oid8Why]], 2]);
     const withOdd: PgSchema = { ...all, tables: [...all.tables, oid8Table("odd"), oid8Table("odder", "stats"),
       { name: "joined", primaryKey: ["id"], joins: [{ name: "odd", table: "odd", on: ["id", "o"], relationship: "many_to_one" }], columns: [{ name: "id", type: "int8" }] }] };
     const [decided, decidedBoots] = await boots(() => own.probe(withOdd));
@@ -547,7 +556,185 @@ test("a check of the tables the catalog's facts decide starts no catalog, and wh
     for (const [what, table] of undecided) assert.equal(verdict({ ...all, tables: [...all.tables, table] }, facts, new Set(["oid8"])), null, what);
     // and one of them asked: a start, which answers in the catalog's words
     const [asked, askedBoots] = await boots(() => own.probe({ ...schema, tables: [...schema.tables, undecided[0]![1]] }));
-    assert.deepEqual([[...asked], askedBoots], [[["public.twice", 'its definition was refused (column "a" specified more than once)']], 1]);
+    assert.deepEqual([[...asked], askedBoots], [[["public.twice", 'its definition was refused (column "a" specified more than once)']], 2]);
+  } finally { await own.stop(); }
+});
+
+/** THE SHAPES A CHECK MAY MEET (the review of PR 1221, whose sweep found 24 the first rules called held where a start
+ *  refused): every type a key or a foreign key may have, collations of each provider on keys and foreign keys, names
+ *  Postgres reserves, cuts or gives its own objects, declared types that meet each other or the catalog's, citext and
+ *  its array, keys of every size. Each is the schema a check is asked of */
+function verdictShapes(): Array<[string, PgSchema]> {
+  type Col = PgTable["columns"][number];
+  const col = (name: string, spelled?: string, extra: Partial<Col> = {}): Col => ({ name, type: "text", ...(spelled !== undefined ? { spelled } : {}), ...extra });
+  const T = (name: string, columns: Col[], extra: Partial<PgTable> = {}): PgTable => ({ name, primaryKey: [], joins: [], columns, ...extra });
+  const base = T("base", [col("id", "bigint")], { primaryKey: ["id"] });
+  const libc = { schema: "public", name: "de_x", provider: "c", collate: "de_DE.UTF-8", locale: null, deterministic: true };
+  const nd = { schema: "public", name: "ci", provider: "i", collate: null, locale: "und-u-ks-level2", deterministic: false };
+  const nd2 = { schema: "public", name: "ci2", provider: "i", collate: null, locale: "und-u-ks-level1", deterministic: false };
+  const fk = (table: string, a: string, b: string): PgTable["joins"][number] => ({ name: table, table, on: [a, b], relationship: "many_to_one" });
+  const uk = (name: string, columns: string[], constraint = false, nnd = false) => ({ name, columns, constraint, nullsNotDistinct: nnd });
+  const C = (schema: string, name: string): Partial<Col> => ({ collation: { schema, name } });
+  const cases: Array<[string, Omit<PgSchema, "database">]> = [
+    ["citext[] alone", { tables: [base, T("ca", [col("a", "citext[]")])] }],
+    ["citext[] with citext elsewhere", { tables: [base, T("cb", [col("a", "citext[]")]), T("cc", [col("b", "citext")])] }],
+    ["libc collation key", { collations: [libc], tables: [base, T("lk", [col("a", "text", C("public", "de_x"))], { primaryKey: ["a"] })] }],
+    ["libc collation no key", { collations: [libc], tables: [base, T("lnk", [col("a", "text", C("public", "de_x"))])] }],
+    ["fk nondet -> default", { collations: [nd], tables: [T("p", [col("k", "text", C("public", "ci"))], { primaryKey: ["k"] }), T("c", [col("k", "text")], { joins: [fk("p", "k", "k")] })] }],
+    ["fk default -> nondet", { collations: [nd], tables: [T("p2", [col("k", "text")], { primaryKey: ["k"] }), T("c2", [col("k", "text", C("public", "ci"))], { joins: [fk("p2", "k", "k")] })] }],
+    ["fk nondet -> other nondet", { collations: [nd, nd2], tables: [T("p3", [col("k", "text", C("public", "ci"))], { primaryKey: ["k"] }), T("c3", [col("k", "text", C("public", "ci2"))], { joins: [fk("p3", "k", "k")] })] }],
+    ["fk C -> default", { tables: [T("p4", [col("k", "text", C("pg_catalog", "C"))], { primaryKey: ["k"] }), T("c4", [col("k", "text")], { joins: [fk("p4", "k", "k")] })] }],
+    ["column xmin", { tables: [base, T("sx", [col("xmin", "bigint")])] }],
+    ["column ctid", { tables: [base, T("sc", [col("ctid", "bigint")])] }],
+    ["col names same 63-byte prefix", { tables: [base, T("lp", [col("a".repeat(70) + "1", "bigint"), col("a".repeat(70) + "2", "bigint")])] }],
+    ["two tables same 63-byte prefix", { tables: [base, T("b".repeat(70) + "1", [col("x", "bigint")]), T("b".repeat(70) + "2", [col("x", "bigint")])] }],
+    ["unique constraint named <t>_<c>_not_null", { tables: [base, T("nn", [col("c", "bigint", { notNull: true })], { uniqueKeys: [uk("nn_c_not_null", ["c"], true)] })] }],
+    ["empty column name", { tables: [base, T("ec", [col("", "bigint")])] }],
+    ["empty table name", { tables: [base, T("", [col("x", "bigint")])] }],
+    ["unknown type", { tables: [base, T("un", [col("u", "unknown")])] }],
+    ["pg_node_tree col", { tables: [base, T("pnt", [col("u", "pg_node_tree")])] }],
+    ["pg_class rowtype col", { tables: [base, T("pcr", [col("u", "pg_class")])] }],
+    ["table named pg_class in public", { tables: [base, T("pg_class", [col("u", "bigint")])] }],
+    ["table named int4", { tables: [base, T("int4", [col("u", "bigint")])] }],
+    ["table named _int4", { tables: [base, T("_int4", [col("u", "bigint")])] }],
+    ["table named text with text col", { tables: [base, T("text", [col("u", "text")])] }],
+    ["table named citext no citext", { tables: [base, T("citext", [col("u", "bigint")])] }],
+    ["table named version", { tables: [base, T("version", [col("u", "bigint")])] }],
+    ["schema information_schema", { tables: [base, T("x1", [col("u", "bigint")], { schema: "information_schema" })] }],
+    ["table information_schema.tables", { tables: [base, T("tables", [col("u", "bigint")], { schema: "information_schema" })] }],
+    ["schema Public", { tables: [base, T("x2", [col("u", "bigint")], { schema: "Public" })] }],
+    ["names with quotes", { tables: [base, T('we"ird', [col('c"ol', "bigint")], { primaryKey: ['c"ol'] })] }],
+    ["names with newline", { tables: [base, T("we\nird", [col("c\nol", "bigint")], { primaryKey: ["c\nol"] })] }],
+    ["column name with ,\\n  ", { tables: [base, T("cn1", [col("a\",\n  \"b", "bigint")])] }],
+    ["table name pkey-ish via schema", { tables: [base, T("t_pkey", [col("u", "bigint")], { schema: "s9" })] }],
+    ["enum other.mood + other.mood table", { tables: [base, T("e1", [col("m", "other.mood", { enumLabels: ["a"] })]), T("mood", [col("u", "bigint")], { schema: "other" })] }],
+    ["enum labels a/A", { tables: [base, T("e2", [col("m", "m2", { enumLabels: ["a", "A"] })])] }],
+    ["enum public.text", { tables: [base, T("e3", [col("m", "public.text", { enumLabels: ["a"] })])] }],
+    ["enum named int4", { tables: [base, T("e4", [col("m", "int4", { enumLabels: ["a"] })])] }],
+    ["enum named citext with citext", { tables: [base, T("e5", [col("m", "citext", { enumLabels: ["a"] })]), T("e6", [col("x", "citext")])] }],
+    ["enum quoted name", { tables: [base, T("e7", [col("m", '"My Mood"', { enumLabels: ["a"] })])] }],
+    ["enum named _mood + mood", { tables: [base, T("e8", [col("m", "mood", { enumLabels: ["a"] }), col("n", "_mood", { enumLabels: ["b"] })])] }],
+    ["enum named like a table's array type", { tables: [base, T("e9", [col("m", "_base", { enumLabels: ["a"] })])] }],
+    ["made named like a table's array type", { tables: [base, T("e10", [col("m", "_base", { made: true })])] }],
+    ["made named int4", { tables: [base, T("m1", [col("m", "int4", { made: true })])] }],
+    ["made public.text", { tables: [base, T("m2", [col("m", "public.text", { made: true })])] }],
+    ["made in information_schema", { tables: [base, T("m3", [col("m", "information_schema.foo", { made: true })])] }],
+    ["enum in information_schema", { tables: [base, T("m4", [col("m", "information_schema.foo", { enumLabels: ["x"] })])] }],
+    ["made other.zz + table other.zz", { tables: [base, T("m5", [col("m", "other.zz", { made: true })]), T("zz", [col("u", "bigint")], { schema: "other" })] }],
+    ["made + enum same name", { tables: [base, T("m6", [col("m", "qq", { made: true }), col("n", "qq", { enumLabels: ["x"] })])] }],
+    ["made with typmod", { tables: [base, T("m7", [col("m", "vector(3)", { made: true })])] }],
+    ["made array", { tables: [base, T("m8", [col("m", "vector(3)[]", { made: true })])] }],
+    ["made named base (table)", { tables: [base, T("m9", [col("m", "base", { made: "row" })])] }],
+    ["varchar(0)", { tables: [base, T("v0", [col("a", "character varying(0)")])] }],
+    ["numeric(5,6)", { tables: [base, T("n56", [col("a", "numeric(5,6)")])] }],
+    ["bit(3)[]", { tables: [base, T("ba", [col("a", "bit(3)[]")])] }],
+    ["timetz(6)[]", { tables: [base, T("ta", [col("a", "time(6) with time zone[]")])] }],
+    ["interval(6)[]", { tables: [base, T("ia", [col("a", "interval(6)[]")])] }],
+    ["char(3) fk", { tables: [T("pk1", [col("k", "character(3)")], { primaryKey: ["k"] }), T("fk1", [col("k", "character(3)")], { joins: [fk("pk1", "k", "k")] })] }],
+    ...["xid", "money", "point", "tid", '"char"', "name", "regclass", "aclitem", "jsonb", "int2vector", "oidvector", "bit varying(4)", "pg_lsn", "xid8", "txid_snapshot", "cid", "refcursor", "tsvector", "tsquery", "macaddr8", "inet", "cidr", "bytea", "bit(4)", "interval", "time with time zone", "uuid", "oid", "regtype", "regproc", "regrole", "regnamespace", "regcollation", "regconfig", "regdictionary", "regoper", "regoperator", "regprocedure", "jsonpath", "xml", "int4range", "pg_snapshot", "real", "double precision", "boolean", "date", "character varying(5)", "pg_node_tree", "pg_class", "text", "bigint", "integer", "numeric(12,2)", "citext"].map((ty): [string, Omit<PgSchema, "database">] =>
+      [`key ${ty}`, { tables: [base, T(`k_${ty.replace(/\W/g, "")}`, [col("k", ty)], { primaryKey: ["k"] })] }]),
+    ...["xid", "money", "tid", '"char"', "name", "regclass", "aclitem", "int2vector", "oidvector", "pg_lsn", "xid8", "cid", "refcursor", "tsvector", "tsquery", "macaddr8", "inet", "cidr", "bytea", "bit(4)", "bit varying(4)", "interval", "time with time zone", "uuid", "oid", "regtype", "regrole", "regnamespace", "regcollation", "regconfig", "regdictionary", "jsonb", "real", "boolean", "date", "character varying(5)", "numeric(5,2)", "timestamp(3) without time zone", "citext", "bigint"].map((ty): [string, Omit<PgSchema, "database">] =>
+      [`fk ${ty}`, { tables: [T(`fp_${ty.replace(/\W/g, "")}`, [col("k", ty)], { primaryKey: ["k"] }), T(`fc_${ty.replace(/\W/g, "")}`, [col("k", ty)], { joins: [fk(`fp_${ty.replace(/\W/g, "")}`, "k", "k")] })] }]),
+    ["key nondet text", { collations: [nd], tables: [base, T("knd", [col("k", "text", C("public", "ci"))], { primaryKey: ["k"] })] }],
+    ["fk integer->integer via unique", { tables: [T("pkp", [col("k", "bigint"), col("p", "macaddr")], { primaryKey: ["k"], uniqueKeys: [uk("pkp_p", ["p"])] }), T("fkp", [col("p", "macaddr")], { joins: [fk("pkp", "p", "p")] })] }],
+    ["fk two joins same col", { tables: [T("pa", [col("k", "bigint")], { primaryKey: ["k"] }), T("pb", [col("k", "bigint")], { primaryKey: ["k"] }), T("fc", [col("k", "bigint")], { joins: [fk("pa", "k", "k"), fk("pb", "k", "k")] })] }],
+    ["fk self", { tables: [T("selfy", [col("k", "bigint"), col("parent", "bigint")], { primaryKey: ["k"], joins: [fk("selfy", "parent", "k")] })] }],
+    ["fk one_to_one both ways", { tables: [T("o1", [col("k", "bigint")], { primaryKey: ["k"], joins: [{ name: "o2", table: "o2", on: ["k", "k"], relationship: "one_to_one" }] }), T("o2", [col("k", "bigint")], { primaryKey: ["k"], joins: [{ name: "o1", table: "o1", on: ["k", "k"], relationship: "one_to_one" }] })] }],
+    ["fk to schema-qualified", { tables: [T("sp", [col("k", "bigint")], { schema: "s3", primaryKey: ["k"] }), T("sc2", [col("k", "bigint")], { joins: [fk("s3.sp", "k", "k")] })] }],
+    ["fk to unique nnd", { tables: [T("unp", [col("k", "bigint")], { uniqueKeys: [uk("unp_k", ["k"], true, true)] }), T("unc", [col("k", "bigint")], { joins: [fk("unp", "k", "k")] })] }],
+    ["fk to bare name in other schema", { tables: [T("sp4", [col("k", "bigint")], { schema: "s4", primaryKey: ["k"] }), T("sc4", [col("k", "bigint")], { joins: [fk("sp4", "k", "k")] })] }],
+    ["unique idx same name 2 schemas", { tables: [T("u1", [col("k", "bigint")], { uniqueKeys: [uk("ux", ["k"])] }), T("u2", [col("k", "bigint")], { schema: "s2", uniqueKeys: [uk("ux", ["k"])] })] }],
+    ["unique constraint same name 2 tables same schema", { tables: [T("u1b", [col("k", "bigint")], { uniqueKeys: [uk("uxb", ["k"], true)] }), T("u2b", [col("k", "bigint")], { uniqueKeys: [uk("uxb", ["k"], true)] })] }],
+    ["unique same cols twice", { tables: [T("u5", [col("k", "bigint")], { uniqueKeys: [uk("a1", ["k"], true), uk("a2", ["k"], true)] })] }],
+    ["unique repeats col", { tables: [T("u7", [col("k", "bigint")], { uniqueKeys: [uk("a4", ["k", "k"], true)] })] }],
+    ["unique idx repeats col", { tables: [T("u7b", [col("k", "bigint")], { uniqueKeys: [uk("a4b", ["k", "k"])] })] }],
+    ["pk repeats col", { tables: [T("u8", [col("k", "bigint")], { primaryKey: ["k", "k"] })] }],
+    ["pk 32 cols", { tables: [T("u9a", Array.from({ length: 32 }, (_, i) => col(`c${i}`, "bigint")), { primaryKey: Array.from({ length: 32 }, (_, i) => `c${i}`) })] }],
+    ["pk 33 cols", { tables: [T("u9", Array.from({ length: 33 }, (_, i) => col(`c${i}`, "bigint")), { primaryKey: Array.from({ length: 33 }, (_, i) => `c${i}`) })] }],
+    ["unique 33 cols", { tables: [T("u10", Array.from({ length: 33 }, (_, i) => col(`c${i}`, "bigint")), { uniqueKeys: [uk("u10k", Array.from({ length: 33 }, (_, i) => `c${i}`))] })] }],
+    ["unique empty cols", { tables: [T("u11", [col("k", "bigint")], { uniqueKeys: [uk("u11k", [])] })] }],
+    ["wide row 1600 bigint", { tables: [T("wide", Array.from({ length: 1600 }, (_, i) => col(`c${i}`, "bigint")))] }],
+    ["40 char(2000), a key of 32", { tables: [T("wide2", Array.from({ length: 40 }, (_, i) => col(`c${i}`, "character(2000)")), { primaryKey: Array.from({ length: 32 }, (_, i) => `c${i}`) })] }],
+    ["comment backslash", { tables: [T("cm", [col("k", "bigint", { description: "a\\b'c" })], { description: "x\\" })] }],
+    ["comment NUL", { tables: [T("cm0", [col("k", "bigint", { description: "a\u0000b" })])] }],
+    ["collation nondet on citext", { collations: [nd], tables: [T("cn", [col("k", "citext", C("public", "ci"))])] }],
+    ["collation default on name", { tables: [T("cnm", [col("k", "name", C("pg_catalog", "default"))])] }],
+    ["collation default on text", { tables: [T("cdf", [col("k", "text", C("pg_catalog", "default"))], { primaryKey: ["k"] })] }],
+    ["collation ucs_basic key", { tables: [T("cub", [col("k", "text", C("pg_catalog", "ucs_basic"))], { primaryKey: ["k"] })] }],
+    ["collation pg_c_utf8 key", { tables: [T("cc8", [col("k", "text", C("pg_catalog", "pg_c_utf8"))], { primaryKey: ["k"] })] }],
+    ["collation icu bogus locale key", { collations: [{ schema: "public", name: "bog", provider: "i", collate: null, locale: "zz-bogus-@@", deterministic: true }], tables: [T("cbg", [col("k", "text", C("public", "bog"))], { primaryKey: ["k"] })] }],
+    ["collation builtin bogus key", { collations: [{ schema: "public", name: "bb", provider: "b", collate: null, locale: "XX", deterministic: true }], tables: [T("cbb", [col("k", "text", C("public", "bb"))], { primaryKey: ["k"] })] }],
+    ["collation libc bogus unique", { collations: [{ schema: "public", name: "lb", provider: "c", collate: "xx_YY.bogus", locale: null, deterministic: true }], tables: [T("clb", [col("k", "text", C("public", "lb"))], { uniqueKeys: [uk("clb_k", ["k"], true)] })] }],
+    ["collation in schema pg_toast", { collations: [{ ...nd, schema: "pg_toast" }], tables: [T("cpt", [col("k", "text", C("pg_toast", "ci"))])] }],
+    ["collation varchar[] nondet", { collations: [nd], tables: [T("cva", [col("k", "character varying(3)[]", C("public", "ci"))])] }],
+    ["fk citext->citext", { tables: [T("cp", [col("k", "citext")], { primaryKey: ["k"] }), T("cfk", [col("k", "citext")], { joins: [fk("cp", "k", "k")] })] }],
+    ["fk enum->enum", { tables: [T("ep", [col("k", "mood", { enumLabels: ["a"] })], { primaryKey: ["k"] }), T("efk", [col("k", "mood", { enumLabels: ["a"] })], { joins: [fk("ep", "k", "k")] })] }],
+    ["fk nondet citext->default citext", { collations: [nd], tables: [T("cp2", [col("k", "citext", C("public", "ci"))], { primaryKey: ["k"] }), T("cfk2", [col("k", "citext")], { joins: [fk("cp2", "k", "k")] })] }],
+    ["fk varchar nondet->varchar", { collations: [nd], tables: [T("vp", [col("k", "character varying(5)", C("public", "ci"))], { primaryKey: ["k"] }), T("vfk", [col("k", "character varying(9)")], { joins: [fk("vp", "k", "k")] })] }],
+    ["a table of oid8 the catalog said it lacks, beside a table of citext", { tables: [base, T("users", [col("id", "bigint"), col("email", "citext"), col("o", "oid8")], { primaryKey: ["id"] }), T("accounts", [col("handle", "citext")])] }],
+  ];
+  return cases.map(([what, s]) => [what, { database: "shop", ...s }]);
+}
+
+test("every check the catalog's facts decide is what the catalog does with the schema: held where it takes every statement, left out where it refuses one (the review of PR 1221)", async () => {
+  const m = catalogModule as unknown as { catalogVerdict: (s: PgSchema, f: unknown, m: ReadonlySet<string>) => ReadonlyMap<string, string> | null; catalogFacts: (l: unknown) => unknown };
+  const facts = m.catalogFacts((await import("../../src/api/postgres/catalog-facts.ts")).CATALOG_FACTS);
+  // ONE catalog booted with no table; each schema's DDL is run in a transaction rolled back after, as a start runs it on
+  // a fresh boot (its statements one by one: the first refused is the answer). An ErrorResponse is a refusal
+  const own = new PgCatalog({ database: "shop", tables: [] }, { log: () => undefined });
+  const refusal = async (statements: string[]): Promise<string | null> => {
+    const reply = decode(await own.run(simpleQuery(["BEGIN;", ...statements, "ROLLBACK;"].join("\n"))));
+    await own.run(simpleQuery("ROLLBACK"));
+    return reply.find((x) => x.type === "E")?.error?.M ?? null;
+  };
+  const wrong: string[] = [];
+  let decided = 0;
+  try {
+    await own.run(simpleQuery("SELECT 1"));
+    for (const [what, s] of verdictShapes()) {
+      const verdict = m.catalogVerdict(s, facts, new Set(["oid8"]));
+      if (verdict === null) continue;
+      decided++;
+      // what it holds, the catalog takes whole; each table it leaves out, the catalog refuses a statement of
+      const kept: PgSchema = { ...s, tables: s.tables.filter((t) => !verdict.has(`${t.schema ?? "public"}.${t.name}`)) };
+      const held = await refusal(catalogDdl(kept));
+      if (held !== null) wrong.push(`${what}: said held, refused (${held})`);
+      for (const t of s.tables.filter((x) => verdict.has(`${x.schema ?? "public"}.${x.name}`))) {
+        if (await refusal(catalogDdl({ ...kept, tables: [...kept.tables, t] })) === null) wrong.push(`${what}: said ${t.name} left out, taken`);
+      }
+    }
+  } finally { await own.stop(); }
+  assert.deepEqual(wrong, [], "the facts decided otherwise than the catalog does");
+  // and they decide most: a check of ordinary tables never waits for a start
+  assert.ok(decided >= 100, `only ${decided} shapes decided`);
+});
+
+test("a type is learnt as lacking only from the catalog's own build, never citext whose extension a try left out (the review of PR 1221)", async () => {
+  const lines: string[] = [];
+  const own = new PgCatalog({ database: "shop", tables: [] }, { log: (l) => lines.push(l) });
+  const base: PgTable = { name: "base", primaryKey: ["id"], joins: [], columns: [{ name: "id", type: "int8" }] };
+  const users: PgTable = { name: "users", primaryKey: ["id"], joins: [], columns: [{ name: "id", type: "int8" }, { name: "email", type: "text", spelled: "citext" }, { name: "o", type: "text", spelled: "oid8" }] };
+  const accounts: PgTable = { name: "accounts", primaryKey: ["id"], joins: [], columns: [{ name: "id", type: "int8" }, { name: "handle", type: "text", spelled: "citext" }] };
+  try {
+    // the start leaves users out, and its try without it makes no citext extension: the reason names o alone
+    const why = "its column o has a type Mason cannot serve yet (oid8). Leave the column out with exclude: [o] on its entry in the sources file";
+    assert.deepEqual([...await own.probe({ database: "shop", tables: [base, users] })], [["public.users", why]]);
+    // a table of citext added after is held, and so is users with o left out, with no start
+    const [later, laterBoots] = await boots(() => own.probe({ database: "shop", tables: [base, users, accounts] }));
+    assert.deepEqual([[...later], laterBoots], [[["public.users", why]], 0]);
+    const [fixed, fixedBoots] = await boots(() => own.probe({ database: "shop", tables: [base, { ...users, columns: users.columns.filter((c) => c.name !== "o") }, accounts] }));
+    assert.deepEqual([[...fixed], fixedBoots], [[], 0]);
+    // and a table of citext[] alone is a start's to judge, never one decided by what another schema lacked
+    const tagged: PgTable = { name: "tagged", primaryKey: ["id"], joins: [], columns: [{ name: "id", type: "int8" }, { name: "tags", type: "text", spelled: "citext[]" }] };
+    const taggedWhy = "its column tags has a type Mason cannot serve yet (citext[]). Leave the column out with exclude: [tags] on its entry in the sources file";
+    const [alone, aloneBoots] = await boots(() => own.probe({ database: "shop", tables: [base, tagged] }));
+    assert.deepEqual([[...alone], aloneBoots], [[["public.tagged", taggedWhy]], 2]);
+    // beside users, whose citext makes the extension the try without it does not (so tagged is refused in that try, a
+    // boot more): each in its own words
+    const [both, bothBoots] = await boots(() => own.probe({ database: "shop", tables: [base, tagged, users] }));
+    assert.deepEqual([[...both], bothBoots], [[["public.tagged", taggedWhy], ["public.users", why]], 3]);
+    const [beside, besideBoots] = await boots(() => own.probe({ database: "shop", tables: [base, tagged, accounts] }));
+    assert.deepEqual([[...beside], besideBoots], [[], 0], "beside a citext column, its extension is made");
   } finally { await own.stop(); }
 });
 
