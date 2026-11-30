@@ -50,7 +50,16 @@ differ from Postgres — the engine's own rules (what is answered, what is refus
   refused one leaves them out, and the start is tried again without them. The reason is said in a person's words
   (`leftOutReason`: the columns of a type the catalog lacks, and the `exclude:` to write), never the engine's name. Only
   a refused statement of no table fails the start. Why: one `oid8` column from Postgres 19 failed every statement of
-  every session. DETECTOR: `tests/postgres-api/catalog.test.ts` "issue 1197".
+  every session. DETECTOR: `tests/postgres-api/catalog.test.ts` "issue 1197". **Every table refused is found on ONE
+  boot** (catalog-worker.ts `init`, issue 1206): the DDL runs in one transaction, a savepoint a statement, the pass
+  rolled back when it left a table out, and the next try runs on the instance already booted. Why: a boot each, ~2 s,
+  and a session's first statement waited for all of them. **A check of the tables (`PgCatalog.probe`) starts nothing
+  where the catalog's own facts decide it** (`catalogVerdict`: its types, the ones a btree key takes, collations, read
+  once at its first start, `FACTS_SQL`; and the types it said it lacks). It is fail closed: a table is decided held only
+  when every statement `catalogDdlOwned` makes for it is one the catalog takes, and anything the rules do not cover is a
+  start. A new kind of statement in `catalogDdlOwned` gets its rule there, or `catalogVerdict` sends every table to a
+  start. Why: a start at each change of the tables, and 10 tables added took 29 s against 5 s. DETECTOR:
+  `tests/postgres-api/catalog.test.ts` "issue 1206" (every decision held to a start of the catalog).
 - **The password is a user's or a token's** (`authenticate`; `listenerLogins`,
   src/duck/users.ts): a `mason user`'s password (`mason_<id>_<mac>`, the MAC over its NAME and id keyed by the API key,
   so the startup packet's user name must be the user's and every statement is attributed), or a token minted from the

@@ -183,7 +183,11 @@ paths:
   the catalog first (`PgCatalog.probe`), and a table it leaves out is left out of the schema too. Its state carries
   the reason as its error (`notServed`), so `mason wait` and `mason status` never call it served. Why: a column of a
   type new in Postgres 19 refused the catalog's start, and every table was said synced while none could be read.
-  DETECTOR: `tests/duck-sync-added.test.ts` "issue 1197".
+  DETECTOR: `tests/duck-sync-added.test.ts` "issue 1197". **The check costs no start where the catalog's own facts
+  decide it** (`catalogVerdict`, issue 1206; postgres-api.md says how), so a table added is served without waiting
+  for one. **A check that fails is fail closed** (`schemaBuilt`): a table it never saw held is not served, its line
+  saying why, and the tables served before, as they were, stay served; the next rebuild checks again. DETECTOR:
+  `tests/duck-sync-added.test.ts` "issue 1206".
 - **A stop cancels on the source every read its interrupt has not ended within 200 ms** (`stop`, `cancelOnSource`,
   issue 1037: a chunk, a catch-up or a poll waiting on a lock in the source held `mason stop` until the lock was
   released). It uses the cut's guarded `pg_cancel_backend` (`cancelBackends`), and that statement fails as `Stopping`,

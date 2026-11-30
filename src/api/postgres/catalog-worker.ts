@@ -5,8 +5,11 @@
  * time on the port and holds a deadline for it; past the deadline it TERMINATES this thread and starts another, so a
  * statement that never ends costs one instance, not the process.
  *
- * Messages in: `{ id, op: "init", statements, optional? }` (start PGlite and run the DDL; the reply names the refused
- * statement, with its place in `statements` as `at` and the catalog's words as `reason`, or the optional ones refused),
+ * Messages in: `{ id, op: "init", statements, owners?, optional?, facts? }` (start PGlite and run the DDL; a refused
+ * statement of no table fails it, the reply naming it, with its place in `statements` as `at` and the catalog's words as
+ * `reason`; a refused statement of a table (its `owners`) leaves those tables out, every one found in ONE pass, and the
+ * instance stays booted for the next try (`booted`); `facts`: the catalog's own types and collations, read before any
+ * DDL (`FACTS_SQL`); the reply names the optional statements refused),
  * `{ id, op: "raw", bytes, at? }` (frontend protocol bytes in, backend bytes out; `at`: the instant the FIRST message
  * runs at, in microseconds since the epoch, `pinnedClock`), `{ id, op: "query", sql }` (rows as
  * objects, for the server's own lookups and the tests), `{ id, op: "close" }`. Every reply carries the id:
@@ -18,7 +21,7 @@ import { citext } from "@electric-sql/pglite/contrib/citext";
 import { instantWallMs, nowMicros } from "../../lib/instant.ts";
 
 type Request =
-  | { id: number; op: "init"; statements: string[]; optional?: string[] }
+  | { id: number; op: "init"; statements: string[]; owners?: string[][]; optional?: string[]; facts?: boolean }
   | { id: number; op: "raw"; bytes: Uint8Array; at?: number }
   | { id: number; op: "query"; sql: string }
   | { id: number; op: "close" };
@@ -39,6 +42,36 @@ class DdlRefused extends Error {
   }
 }
 let db: PGlite | null = null;
+/** an instance booted whose DDL is not applied (a try that left tables out rolled it back): the next `init` uses it, so
+ *  a table the catalog refuses costs a pass of the DDL, never another boot (issue 1206: N + 1 boots for N tables refused) */
+let booted: PGlite | null = null;
+
+/**
+ * THE CATALOG'S OWN FACTS, read once from an instance before any DDL (catalog.ts `CatalogFacts`, `catalogVerdict`):
+ * - `type`: every type of pg_catalog a column can have (no pseudo-type), as format_type spells it;
+ * - `btree`: those a primary key or unique index takes, as GetDefaultOpClass picks a default btree operator class:
+ *   exactly one of the type's own, else of those it is binary coercible to, exactly one of its category's preferred
+ *   type, else exactly one (`character varying` takes text's, its preferred, over `character`'s). Base types only, never
+ *   an array, composite, range or enum, which a polymorphic class (array_ops, record_ops …) takes too;
+ * - `collatable`: those that take a collation;
+ * - `collation`: every collation usable under UTF8, as `[schema, name]`.
+ */
+const FACTS_SQL = `SELECT 'type' AS k, pg_catalog.format_type(t.oid, NULL) AS v FROM pg_catalog.pg_type t
+  WHERE t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND t.typisdefined AND t.typtype <> 'p'
+UNION ALL SELECT 'btree', pg_catalog.format_type(t.oid, NULL) FROM pg_catalog.pg_type t
+  WHERE t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND t.typisdefined AND t.typtype = 'b' AND t.typcategory <> 'A' AND CASE
+    (SELECT count(*) FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a ON a.oid = o.opcmethod WHERE a.amname = 'btree' AND o.opcdefault AND o.opcintype = t.oid)
+    WHEN 1 THEN true
+    WHEN 0 THEN (SELECT count(*) FILTER (WHERE p.typispreferred AND p.typcategory = t.typcategory) = 1
+        OR (count(*) FILTER (WHERE p.typispreferred AND p.typcategory = t.typcategory) = 0 AND count(*) = 1)
+      FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a ON a.oid = o.opcmethod JOIN pg_catalog.pg_type p ON p.oid = o.opcintype
+      JOIN pg_catalog.pg_cast c ON c.castsource = t.oid AND c.casttarget = o.opcintype AND c.castmethod = 'b' AND c.castcontext = 'i'
+      WHERE a.amname = 'btree' AND o.opcdefault)
+    ELSE false END
+UNION ALL SELECT 'collatable', pg_catalog.format_type(t.oid, NULL) FROM pg_catalog.pg_type t
+  WHERE t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND t.typisdefined AND t.typtype <> 'p' AND t.typcollation <> 0
+UNION ALL SELECT 'collation', pg_catalog.json_build_array(n.nspname, c.collname)::text FROM pg_catalog.pg_collation c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace WHERE c.collencoding IN (-1, pg_catalog.pg_char_to_encoding('UTF8'))`;
 
 /**
  * THE CATALOG'S CLOCK IS THE SESSION'S TRANSACTION'S (GitHub issue 253, review r3 of PR 333): `bytes`' first message
@@ -91,35 +124,59 @@ port.on("message", (m: Request) => {
       switch (m.op) {
         case "init": {
           // citext bundled: a copied citext column is declared as itself (catalog.ts `catalogDdl`)
-          const instance = new PGlite({ extensions: { citext } });
+          const instance = booted ?? new PGlite({ extensions: { citext } });
+          booted = null;
           await instance.waitReady;
+          const facts = m.facts === true ? (await instance.query<{ k: string; v: string }>(FACTS_SQL)).rows : undefined;
+          // ONE PASS FINDS EVERY TABLE THE CATALOG REFUSES (issue 1206): the DDL runs in one transaction, each statement
+          // under a savepoint. A refused statement of a table leaves its tables out (no statement they own runs after
+          // it), and the pass goes on. With any left out, the pass is rolled back and the caller tries again without them
+          // (a foreign key to one is a comment then: catalog.ts `catalogDdlOwned`), on this instance, booted once
+          const left = new Map<string, { at: number; reason: string }>();
+          await instance.exec("BEGIN");
           for (const [at, statement] of m.statements.entries()) {
+            const owners = m.owners?.[at] ?? [];
+            if (owners.some((t) => left.has(t))) continue;
+            await instance.exec("SAVEPOINT mason_ddl");
             try {
               await instance.exec(statement);
+              await instance.exec("RELEASE SAVEPOINT mason_ddl");
             } catch (e) {
-              // the half-made instance is discarded (the start failed, said below with the statement); a close that fails is said too
+              if (owners.length > 0) {
+                await instance.exec("ROLLBACK TO SAVEPOINT mason_ddl");
+                for (const t of owners) left.set(t, { at, reason: errorMessage(e) });
+                continue;
+              }
+              // a statement of no table: the half-made instance is discarded (the start failed, said below with the
+              // statement); a close that fails is said too
               await instance.close().catch((ce: unknown) => console.error(`catalog worker: the catalog did not close cleanly after a refused DDL: ${errorMessage(ce)}`));
-              // which statement, so the caller can leave out the table it belongs to and start again (catalog.ts `#ensureStarted`)
               throw new DdlRefused(`the catalog DDL was refused (${errorMessage(e)}) at:\n${statement}`, at, errorMessage(e), e);
             }
           }
+          if (left.size > 0) {
+            await instance.exec("ROLLBACK");
+            booted = instance;
+            port.postMessage({ id: m.id, ok: true, leftOut: [...left].map(([table, r]) => ({ table, ...r })), ...(facts !== undefined ? { facts } : {}) });
+            return;
+          }
+          await instance.exec("COMMIT");
           // a statement the catalog may do without (a source's column default or view, catalog.ts `catalogDefaults`,
           // `catalogViews`): each on its own (a multi-statement one is its own implicit transaction: all or none), in
           // passes while one more stands — a view over a view stands once the other does — and the refused ones named in
           // the reply for the log
-          let left = [...(m.optional ?? [])];
+          let rest = [...(m.optional ?? [])];
           let refused: Array<{ statement: string; message: string }> = [];
-          for (let progress = true; progress && left.length > 0;) {
+          for (let progress = true; progress && rest.length > 0;) {
             refused = [];
-            for (const statement of left) {
+            for (const statement of rest) {
               try { await instance.exec(statement); }
               catch (e) { refused.push({ statement, message: errorMessage(e) }); }
             }
-            progress = refused.length < left.length;
-            left = refused.map((r) => r.statement);
+            progress = refused.length < rest.length;
+            rest = refused.map((r) => r.statement);
           }
           db = instance;
-          port.postMessage({ id: m.id, ok: true, ...(refused.length > 0 ? { refused } : {}) });
+          port.postMessage({ id: m.id, ok: true, ...(refused.length > 0 ? { refused } : {}), ...(facts !== undefined ? { facts } : {}) });
           return;
         }
         case "raw": {
@@ -136,8 +193,9 @@ port.on("message", (m: Request) => {
           return;
         }
         case "close": {
-          const instance = db;
+          const instance = db ?? booted;
           db = null;
+          booted = null;
           if (instance !== null) await instance.close();
           port.postMessage({ id: m.id, ok: true });
           return;

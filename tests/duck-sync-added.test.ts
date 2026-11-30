@@ -644,6 +644,57 @@ test("a synced table the catalog cannot hold is not served and says why, and eve
   } finally { await catalog.stop(); }
 });
 
+test("ten tables of ordinary types added one at a time are each served with no start of the catalog: its facts decide the check (issue 1206)", { timeout: 300_000 }, async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `t${i}`);
+  const columns = [column("id"), column("v", "text")];
+  const lines: string[] = [];
+  const catalog = new PgCatalog({ database: "x", tables: [] }, { log: (l) => lines.push(l) });
+  const starts = (): number => lines.filter((l) => l.startsWith("catalog: PGlite started in")).length;
+  try {
+    await withSync({
+      mode: "poll", tables: [table("base", 10, columns)],
+      seed: async (run) => { for (const n of ["base", ...names]) { await run(copied(n, columns)); await run(polled(n)); } },
+    }, async (sync) => {
+      const use = (sync as unknown as { useCatalogProbe: (p: (s: PgSchema) => Promise<ReadonlyMap<string, string>>) => Promise<void> }).useCatalogProbe;
+      // the first check reads the catalog's facts, at a start
+      await use.call(sync, (s) => catalog.probe(s));
+      assert.deepEqual(sync.schema().tables.map((t) => t.name), ["base"]);
+      const first = starts();
+      for (let i = 1; i <= names.length; i++) {
+        await sync.setTables([table("base", 10, columns), ...names.slice(0, i).map((n) => table(n, 10, columns))]);
+        assert.deepEqual(sync.schema().tables.map((t) => t.name), ["base", ...names.slice(0, i)], "served once the check answers");
+      }
+      assert.equal(starts() - first, 0, `no start for the ten tables added:\n${lines.join("\n")}`);
+      assert.equal(catalog.started, false);
+    });
+  } finally { await catalog.stop(); }
+});
+
+test("a check of the tables that fails serves no table it never saw held, says why on its line, and keeps serving the ones it held (issue 1206)", async () => {
+  await withSync({
+    mode: "poll", tables: [table("a")],
+    seed: async (run) => { for (const n of ["a", "b"]) { await run(copied(n)); await run(polled(n)); } },
+  }, async (sync) => {
+    let fails = false;
+    const use = (sync as unknown as { useCatalogProbe: (p: (s: PgSchema) => Promise<ReadonlyMap<string, string>>) => Promise<void> }).useCatalogProbe;
+    await use.call(sync, async () => { if (fails) throw new Error("the catalog could not start: its worker exited"); return new Map(); });
+    assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a"]);
+    // FAIL CLOSED: the check cannot tell, so the table added is not served; the one held before still is
+    fails = true;
+    await sync.setTables([table("a"), table("b")]);
+    assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a"]);
+    const state = new Map(sync.state().map((s) => [s.source, s]));
+    assert.equal(syncStateOf(state.get("public.a")), "synced");
+    assert.equal(state.get("public.b")?.error, "it is not served: the catalog could not check it yet (the catalog could not start: its worker exited). It is checked again at the next rebuild of the catalog");
+    assert.equal(syncStateOf(state.get("public.b")), "failed");
+    // the next rebuild checks it again, and serves it
+    fails = false;
+    await sync.setTables([table("a"), table("b")]);
+    assert.deepEqual(sync.schema().tables.map((t) => t.name), ["a", "b"]);
+    assert.equal(sync.state().find((s) => s.source === "public.b")?.error, null);
+  });
+});
+
 test("a table whose entry the run cannot take is held alone: not synced, its synced data served, its line saying why; the others kept current, and it is let go once its entry is fixed (issue 1074)", async () => {
   const why = "public.b is not synced: mason/sources/app.yml: tables.b.columns: public.b has no column x. Mason holds the table and serves its synced data as it was.";
   await withSync({ mode: "poll", tables: [table("a"), table("b")], seed: async (run) => { for (const n of ["a", "b"]) { await run(copied(n)); await run(polled(n)); } } }, async (sync, logged, events) => {

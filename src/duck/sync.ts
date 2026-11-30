@@ -6935,6 +6935,12 @@ export class Sync {
       } catch (e) {
         // the catalog could not start at all: every statement says so on the wire, and the check is made again at the next rebuild
         this.log(`the catalog could not be checked for the synced tables (it is checked again at the next rebuild of the catalog): ${this.errorText(e)}`);
+        // FAIL CLOSED (issue 1206): a table the catalog was not seen to hold is not served. One served before, as it was
+        // then, stays served; any other is left out with why (one left out before keeps its reason)
+        const servedBefore = new Set(this.currentSchema.tables.map((t) => JSON.stringify(t)));
+        const why = `the catalog could not check it yet (${this.errorText(e).split("\n")[0]}). It is checked again at the next rebuild of the catalog`;
+        this.catalogLeftOut = new Map(tables.filter((t) => !servedBefore.has(JSON.stringify(t)))
+          .map((t) => { const key = `${t.schema ?? "public"}.${t.name}`; return [key, this.catalogLeftOut.get(key) ?? why] as const; }));
       }
     }
     const kept = tables.filter((t) => !this.catalogLeftOut.has(`${t.schema ?? "public"}.${t.name}`));

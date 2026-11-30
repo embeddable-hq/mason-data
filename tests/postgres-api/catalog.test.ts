@@ -401,6 +401,120 @@ test("the catalog's probe answers which tables of a schema it leaves out, and st
   } finally { await own.stop(); }
 });
 
+// --- issue 1206: what a check of the tables costs -----------------------------------------------------------------
+
+/** a table of one column of oid8, Postgres 19's type, which the catalog's Postgres (18) lacks */
+const oid8Table = (name: string, schemaName?: string): PgTable => ({ name, ...(schemaName !== undefined ? { schema: schemaName } : {}), primaryKey: [], joins: [], columns: [{ name: "o", type: "text", spelled: "oid8" }] });
+const oid8Why = "its column o has a type Mason cannot serve yet (oid8). Leave the column out with exclude: [o] on its entry in the sources file";
+
+/** the shapes the catalog's facts decide it holds (`catalogVerdict`): every type with each typmod it knows, arrays, an
+ *  enum, a made type, citext, collations, primary and unique keys of each kind, foreign keys to both, a second schema */
+const ordinary: PgSchema = {
+  database: "shop",
+  collations: [{ schema: "public", name: "mason_ci", provider: "i", collate: null, locale: "und-u-ks-level2", deterministic: false }],
+  tables: [
+    { name: "accounts", primaryKey: ["id"], uniqueKeys: [{ name: "accounts_email_key", columns: ["email"], constraint: true, nullsNotDistinct: false },
+      { name: "accounts_code_idx", columns: ["code"], constraint: false, nullsNotDistinct: true }], joins: [], columns: [
+      { name: "id", type: "text", spelled: "uuid", notNull: true }, { name: "email", type: "text", spelled: "character varying(320)" },
+      { name: "code", type: "text", spelled: "character(4)" }, { name: "handle", type: "text", spelled: "citext" },
+      { name: "nick", type: "text", collation: { schema: "public", name: "mason_ci" } }, { name: "sorted", type: "text", collation: { schema: "pg_catalog", name: "C" } },
+      { name: "mood", type: "text", spelled: "mood", enumLabels: ["sad", "ok", "happy"] }, { name: "moods", type: "text", spelled: "mood[]", enumLabels: ["sad", "ok", "happy"] },
+      { name: "spot", type: "text", spelled: "pair", made: "row" }, { name: "tags", type: "text", spelled: "character varying(20)[]" }] },
+    { name: "payments", schema: "stats", primaryKey: ["account_id", "n"], joins: [
+      { name: "accounts", table: "accounts", on: ["account_id", "id"], relationship: "many_to_one" },
+      { name: "by_email", table: "accounts", on: ["email", "email"], relationship: "many_to_one" }], columns: [
+      { name: "account_id", type: "text", spelled: "uuid" }, { name: "n", type: "int4" }, { name: "email", type: "text", spelled: "character varying(100)" },
+      { name: "amount", type: "numeric", spelled: "numeric(12,2)" }, { name: "rate", type: "numeric", spelled: "numeric(5,-2)" },
+      { name: "at", type: "timestamptz", spelled: "timestamp(3) with time zone" }, { name: "local", type: "text", spelled: "timestamp(0) without time zone" },
+      { name: "t", type: "text", spelled: "time(6) with time zone" }, { name: "span", type: "text", spelled: "interval(2)" },
+      { name: "flags", type: "text", spelled: "bit varying(64)" }, { name: "b", type: "text", spelled: "bit(1)[]" }, { name: "kind", type: "text", spelled: "\"char\"" },
+      { name: "doc", type: "jsonb" }, { name: "raw", type: "text", spelled: "json" }, { name: "addr", type: "text", spelled: "inet" },
+      { name: "range", type: "text", spelled: "int4range" }, { name: "p", type: "text", spelled: "point" }, { name: "cost", type: "text", spelled: "money" }] },
+    { name: "handles", primaryKey: ["handle"], joins: [], columns: [{ name: "handle", type: "text", spelled: "citext" }, { name: "mood", type: "text", spelled: "mood", enumLabels: ["sad", "ok", "happy"] }],
+      uniqueKeys: [{ name: "handles_mood_key", columns: ["mood"], constraint: true, nullsNotDistinct: false }] },
+  ],
+};
+
+test("one start of the catalog finds every table it refuses, never a boot for each (issue 1206)", async () => {
+  // four tables the catalog refuses, beside tables it holds: one boot, as a start with none
+  const lines: string[] = [];
+  const own = new PgCatalog({ database: "shop", tables: [orders, oid8Table("odd0"), customers, oid8Table("odd1"), regions, oid8Table("odd2", "stats"), oid8Table("odd3")] }, { log: (l) => lines.push(l) });
+  try {
+    assert.deepEqual(rowsOf(await own.run(simpleQuery("SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM regions)"))), [["0", "0"]]);
+    assert.equal((own as unknown as { boots?: number }).boots, 1, "one boot for the start, whatever it left out");
+    assert.deepEqual([...own.leftOut], [["public.odd0", oid8Why], ["public.odd1", oid8Why], ["stats.odd2", oid8Why], ["public.odd3", oid8Why]]);
+    // what it holds is what a start of those tables alone holds: the foreign keys between them too, and nothing of a table left out
+    assert.deepEqual(rowsOf(await own.run(simpleQuery("SELECT conname FROM pg_constraint WHERE contype = 'f' ORDER BY 1"))), [["orders_customer_id_fkey"], ["orders_referrer_id_fkey"], ["orders_region_code_fkey"]]);
+    assert.deepEqual(rowsOf(await own.run(simpleQuery("SELECT relname FROM pg_class WHERE relname LIKE 'odd%'"))), []);
+    // the schema served without them is the one it holds: the listener, given it, starts no second instance
+    assert.equal(own.holds({ database: "shop", tables: [orders, customers, regions] }), true);
+    assert.equal(own.holds({ database: "shop", tables: [orders, regions] }), false);
+    // a start of no table refused after one that refused: still one boot each
+    await own.stop();
+    await own.run(simpleQuery("SELECT 1"));
+    assert.equal((own as unknown as { boots?: number }).boots, 2);
+    assert.equal(lines.filter((l) => l.includes("is left out")).length, 4, "each said once");
+  } finally { await own.stop(); }
+});
+
+test("a check of the tables the catalog's facts decide starts no catalog, and what they decide is what a start answers (issue 1206)", async () => {
+  const verdict = (catalogModule as { catalogVerdict?: (s: PgSchema, f: unknown, m: ReadonlySet<string>) => ReadonlyMap<string, string> | null }).catalogVerdict;
+  assert.ok(verdict !== undefined, "catalog.ts decides a check by the catalog's facts");
+  const own = new PgCatalog({ database: "shop", tables: [] }, { log: () => undefined });
+  const started = async (s: PgSchema): Promise<ReadonlyMap<string, string>> => {
+    const fresh = new PgCatalog(s, { log: () => undefined });
+    try { await fresh.run(simpleQuery("SELECT 1")); return fresh.leftOut; } finally { await fresh.stop(); }
+  };
+  const boots = (): number | undefined => (own as unknown as { boots?: number }).boots;
+  try {
+    // the first check reads the facts, at a start: there is none to read them from before
+    assert.deepEqual([...await own.probe(schema)], []);
+    assert.equal(boots(), 1);
+    const facts = (own as unknown as { facts: unknown }).facts;
+    assert.ok(facts !== null);
+    // every shape the facts decide is held, and a start of the catalog holds them all
+    const all: PgSchema = { ...ordinary, tables: [...schema.tables, ...ordinary.tables] };
+    assert.deepEqual(verdict(all, facts, new Set()), new Map());
+    assert.deepEqual([...await own.probe(all)], []);
+    assert.equal(boots(), 1, "decided by the facts: no start");
+    assert.equal(own.started, false);
+    assert.deepEqual([...await started(all)], [], "a start holds every table the facts said it holds");
+    // a type the catalog does not know: a start, which learns that it lacks it; then decided without one
+    assert.equal(verdict({ ...all, tables: [...all.tables, oid8Table("odd")] }, facts, new Set()), null);
+    assert.deepEqual([...await own.probe({ ...all, tables: [...all.tables, oid8Table("odd")] })], [["public.odd", oid8Why]]);
+    assert.equal(boots(), 2);
+    const withOdd: PgSchema = { ...all, tables: [...all.tables, oid8Table("odd"), oid8Table("odder", "stats"),
+      { name: "joined", primaryKey: ["id"], joins: [{ name: "odd", table: "odd", on: ["id", "o"], relationship: "many_to_one" }], columns: [{ name: "id", type: "int8" }] }] };
+    const decided = await own.probe(withOdd);
+    assert.equal(boots(), 2, "decided by the facts and the type it said it lacks: no start");
+    assert.deepEqual([...decided], [["public.odd", oid8Why], ["stats.odder", oid8Why]]);
+    assert.deepEqual([...await started(withOdd)], [...decided], "a start leaves out what the facts said, in the same words");
+    // FAIL CLOSED: what the facts cannot tell is asked of a start, each shape below on its own
+    const undecided: Array<[string, PgTable, PgSchema["collations"]?]> = [
+      ["a column named twice", { name: "twice", primaryKey: [], joins: [], columns: [{ name: "a", type: "int8" }, { name: "a", type: "text" }] }],
+      ["a key no btree operator class takes", { name: "keyed", primaryKey: ["j"], joins: [], columns: [{ name: "j", type: "text", spelled: "json" }] }],
+      ["a key of a made type", { name: "made_key", primaryKey: ["p"], joins: [], columns: [{ name: "p", type: "text", spelled: "pair", made: "row" }] }],
+      ["an array key", { name: "array_key", primaryKey: ["a"], joins: [], columns: [{ name: "a", type: "text", spelled: "integer[]" }] }],
+      ["a unique index named as the catalog names a primary key's", { name: "named", primaryKey: ["id"], joins: [], columns: [{ name: "id", type: "int8" }, { name: "x", type: "int8" }],
+        uniqueKeys: [{ name: "orders_pkey", columns: ["x"], constraint: false, nullsNotDistinct: false }] }],
+      ["a table named as the catalog names a primary key's", { name: "orders_pkey", primaryKey: [], joins: [], columns: [{ name: "id", type: "int8" }] }],
+      ["a table named as an enum", { name: "mood", primaryKey: [], joins: [], columns: [{ name: "id", type: "int8" }] }],
+      ["a made type under a collation", { name: "made_coll", primaryKey: [], joins: [], columns: [{ name: "p", type: "text", spelled: "pair", made: "row", collation: { schema: "pg_catalog", name: "C" } }] }],
+      ["a collation the catalog lacks and the source does not declare", { name: "coll", primaryKey: [], joins: [], columns: [{ name: "c", type: "text", collation: { schema: "public", name: "nowhere" } }] }],
+      ["a type the catalog does not know", { name: "regdb", primaryKey: [], joins: [], columns: [{ name: "r", type: "text", spelled: "regdatabase" }] }],
+      ["a typmod past the catalog's limit", { name: "wide", primaryKey: [], joins: [], columns: [{ name: "n", type: "numeric", spelled: "numeric(1001,0)" }] }],
+      ["a typmod it does not know", { name: "span", primaryKey: [], joins: [], columns: [{ name: "i", type: "text", spelled: "interval year to month" }] }],
+      ["a foreign key between two types", { name: "fk", primaryKey: [], joins: [{ name: "regions", table: "regions", on: ["code", "code"], relationship: "many_to_one" }],
+        columns: [{ name: "code", type: "text", spelled: "character varying(8)" }] }],
+      ["a table named as citext's type", { name: "citext", primaryKey: [], joins: [], columns: [{ name: "id", type: "int8" }] }],
+    ];
+    for (const [what, table] of undecided) assert.equal(verdict({ ...all, tables: [...all.tables, table] }, facts, new Set(["oid8"])), null, what);
+    // and one of them asked: a start, which answers in the catalog's words
+    assert.deepEqual([...await own.probe({ ...schema, tables: [...schema.tables, undecided[0]![1]] })], [["public.twice", 'its definition was refused (column "a" specified more than once)']]);
+    assert.equal(boots(), 3);
+  } finally { await own.stop(); }
+});
+
 test("a refused statement of no table fails the start in the catalog's words, never naming its engine, and the object tries again", async () => {
   const own = new PgCatalog(schema, { log: () => undefined, setup: ["SELECT * FROM no_such_relation"] });
   try {
