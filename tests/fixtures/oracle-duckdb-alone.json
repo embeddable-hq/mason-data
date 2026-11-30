@@ -1,17 +1,17 @@
 {
-  "statements": 8330,
+  "statements": 8331,
   "mason": {
     "exact": 7803,
     "decided": 46,
-    "refused": 481,
+    "refused": 482,
     "differs": 0
   },
   "duckdb": {
     "exact": 1952,
     "name": 1559,
     "refused": 1968,
-    "value": 1217,
-    "rows": 638,
+    "value": 1219,
+    "rows": 637,
     "text": 86,
     "other": 910
   },
@@ -22,6 +22,7 @@
         "array-subquery-element": { "planted": 0, "natural": 9 },
         "bc-timestamptz-zone": { "planted": 0, "natural": 10 },
         "bytea-forms": { "planted": 1, "natural": 0 },
+        "catalog-beside-synced": { "planted": 1, "natural": 0 },
         "citext-forms": { "planted": 0, "natural": 11 },
         "collation-unknown": { "planted": 1, "natural": 5 },
         "div-numeric": { "planted": 1, "natural": 0 },
@@ -94,13 +95,14 @@
       }
     },
     "everyAsk": {
-      "asked": 114165,
+      "asked": 114168,
       "refused": {
         "array-lower-bound": { "planted": 0, "natural": 2 },
         "array-remove-type": { "planted": 3, "natural": 0 },
         "array-subquery-element": { "planted": 0, "natural": 27 },
         "bc-timestamptz-zone": { "planted": 0, "natural": 30 },
         "bytea-forms": { "planted": 3, "natural": 0 },
+        "catalog-beside-synced": { "planted": 3, "natural": 0 },
         "citext-forms": { "planted": 0, "natural": 95 },
         "collation-unknown": { "planted": 3, "natural": 15 },
         "div-numeric": { "planted": 3, "natural": 0 },
