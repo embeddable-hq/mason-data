@@ -64,6 +64,8 @@ const REST_WEIGHTS: Readonly<Record<string, number>> = {
   "tests/integration/duck-stream.itest.ts": 253,
   "tests/integration/duck-pool.itest.ts": 229,
   "tests/integration/cli-table-rename.itest.ts": 225,
+  // its first CI run, 30 November 2026 (46460414112): 147 s and 98 s for its two tests, 2 s apart
+  "tests/integration/cli-join-open.itest.ts": 250,
   "tests/integration/cli-upgrade.itest.ts": 222,
   "tests/integration/duck-secret.itest.ts": 204,
   "tests/integration/duck-libc-read.itest.ts": 198,
