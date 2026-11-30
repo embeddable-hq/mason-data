@@ -7,10 +7,18 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   the top of your sources file again. The other choices set the table on its own. A table set to Off on its own stays
   off when the sync for all tables changes. If the sync for all tables is Live and a table can't be kept Live, "Same as
   all tables" is greyed out with the reason.
-- **The Tables list says where each table's sync comes from**, under its sync: "(all tables)" or "(this table only)".
+- **The Tables list says where each table's sync comes from**, under its sync: "for all tables" or "for this table only".
 - **`mason add <table> --sync default` does the same from the command line.** It takes the table's own `sync:` line
   off its entry, so the table follows the file's `sync:`. If that changes how the table syncs, its synced data is kept
   and caught up by one poll, as with any change of `sync:`.
+- **The web page can set the sync of every table at once.** The Tables page has a "Sync for all tables" line over the
+  Added list. It sets the `sync:` at the top of your sources file to Off or a poll. Tables with a sync of their own
+  keep it, unless you tick the box to switch them too. Before it saves, the page lists every table whose sync changes,
+  with its size. Mason reads each of those tables once right away, which scans the whole table on your database. A
+  table of more than 1,000,000 rows keeps the sync it has unless you tick it, and the page shows what each poll of it
+  would cost your database. In a project deployed read-only, the line shows the sync with no button.
+- **`mason add <table> --sync` refuses a value with a space that is not a plain space**, such as a no-break space
+  pasted from a document. It also suggests `default` for a value close to it, such as `DEFAULT` or `defualt`.
 
 ## What was wrong and is now right
 

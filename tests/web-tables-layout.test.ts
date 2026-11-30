@@ -82,7 +82,7 @@ let syncs = 0;
  *  added has a synced table's fields under its name, the one removed a table not added's. Reset at each page opened. */
 let follows = false;
 /** A page opened with `{ live: true }` has payments kept by replication on its own entry ("Live (replication)" over
- *  "(this table only)", the longest sync label: issue 1217); the others follow the file's, "(all tables)";
+ *  "for this table only", the longest sync label: issue 1217); the others follow the file's, "for all tables";
  *  `{ readOnly: true }` is a server's page whose sources file cannot be changed (the words, no buttons). */
 let variant: { live?: boolean; readOnly?: boolean } = {};
 const addedNow = new Set<string>(), removedNow = new Set<string>();
@@ -113,6 +113,17 @@ const server = http.createServer((req, res) => {
     if (form[2] === "columns") return json({ table: t, columns: ["id", "name", "status", "created_at", "api_token"].map((c) => ({ name: c, type: c === "id" ? "bigint" : "text", nullable: true, comment: null, references: null })) });
     return json({ table: t, sync: { value: "off", from: "default" }, rows: 1200, bigRows: false, live: { allowed: true, checks: [] },
       polls: [["poll 5m", 300], ["poll 15m", 900], ["poll 1h", 3600], ["poll 1d", 86_400]].map(([sync, seconds]) => ({ sync, seconds, cost: null })) });
+  }
+  // the sync for all tables (issue 1218): its choices, and what saving a sync would do — a long name and a big table
+  if (url.pathname === "/api/sync-all" && req.method === "GET") {
+    if (!url.searchParams.has("sync")) return json({ now: { value: "off", from: "file" }, own: [`public.${LONG}`], polls: ["poll 5m", "poll 15m", "poll 1h", "poll 1d"], file: "/app/mason/sources/shop.yml" });
+    const scan = { rows: 1200, scanSeconds: 0.001, everySeconds: 3600, busyPercent: 0, basis: "assumed", rowsPerSecond: 1_800_000 };
+    const sync = url.searchParams.get("sync")!;
+    const changed = NAMES.filter((n) => n !== LONG).map((n) => ({ table: `public.${n}`, now: { value: "off", from: "file" }, after: { value: sync, from: "file" }, rows: 1200, bytes: 8192,
+      big: false, kept: false, cost: null, firstPoll: scan }));
+    const big = { table: `public.${LONG}`, now: { value: "off", from: "entry" }, after: { value: "off", from: "entry" }, rows: 40_000_000, bytes: 9 * 1024 ** 3, big: true, kept: true,
+      cost: { rows: 40_000_000, scanSeconds: 22, everySeconds: 3600, busyPercent: 1, basis: "assumed", rowsPerSecond: 1_800_000 }, firstPoll: null };
+    return json({ sync, now: { value: "off", from: "file" }, own: [`public.${LONG}`], switchOwn: false, tables: [...changed, big], changed: changed.length, already: false, file: "/app/mason/sources/shop.yml" });
   }
   if (url.pathname === "/api/remove") {
     let body = "";
@@ -297,6 +308,31 @@ for (const [what, attr, form] of [["the Sync choice", "data-choose-sync", "form[
   });
 }
 
+test(`the Sync for all tables line and its dialog, chosen and reviewed: nothing in the lists moves, the dialog inside the window with its Save in reach, the page never wider than the window: 375, 900 and 1280 px (issue 1218)`, { skip: noBrowser }, async () => {
+  for (const width of [375, 900, 1280]) {
+    const p = await open(width);
+    const before = await boxes(p);
+    await p.click("#sync-all");
+    await p.waitForSelector(".pop.ask:not([hidden]) form[data-sync-all-form]");
+    await p.click('.pop.ask:not([hidden]) input[name="sync"][value="poll 1h"]');
+    await p.click('.pop.ask:not([hidden]) form[data-sync-all-form] button[type="submit"]');
+    await p.waitForSelector(".pop.ask:not([hidden]) form[data-sync-all-review]");
+    await p.waitForTimeout(200);
+    const after = await boxes(p);
+    const fit = await p.evaluate<{ pop: [number, number, number, number]; save: [number, number, number, number]; win: [number, number]; wide: number }>(`(() => {
+      const r = (e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+      const pop = document.querySelector(".pop.ask:not([hidden])");
+      return { pop: r(pop), save: r(pop.querySelector('button[type="submit"]')), win: [window.innerWidth, window.innerHeight], wide: document.documentElement.scrollWidth - window.innerWidth };
+    })()`);
+    await p.close();
+    assert.deepEqual(after.filter((x, i) => x !== before[i]), [], `${width} px: nothing moved`);
+    const [l, t, r, b] = fit.pop, [w, h] = fit.win;
+    assert.ok(l >= 0 && t >= 0 && r <= w + 0.5 && b <= h + 0.5, `${width} px: the dialog inside the window (${fit.pop.join(", ")} of ${w}×${h})`);
+    assert.ok(fit.save[3] <= h + 0.5 && fit.save[1] >= 0, `${width} px: its Save in reach (${fit.save.join(", ")})`);
+    assert.ok(fit.wide <= 0, `${width} px: the page ${fit.wide} px wider than the window`);
+  }
+});
+
 /** Every Columns and Sync label shown whose words do not fit inside its box: a button's content box, or, for a
  *  read-only page's words, its cell's. Measured from the words' own boxes (a range), not the element's scroll width. */
 const unfit = (p: Page) => p.evaluate<{ labels: number; out: string[] }>(`(() => {
@@ -314,16 +350,16 @@ const unfit = (p: Page) => p.evaluate<{ labels: number; out: string[] }>(`(() =>
   return { labels: labels.length, out };
 })()`);
 
-test(`every Columns and Sync label reads whole inside its box, "Live (replication) (this table only)" included, editable and read-only: 375, 900, 1024, 1280 and 1600 px (issues 1110, 1217)`, { skip: noBrowser }, async () => {
+test(`every Columns and Sync label reads whole inside its box, "Live (replication) for this table only" included, editable and read-only: 375, 900, 1024, 1280 and 1600 px (issues 1110, 1217)`, { skip: noBrowser }, async () => {
   const found: string[] = [];
   for (const readOnly of [false, true]) {
     for (const width of [375, 900, 1024, 1280, 1600]) {
       const p = await open(width, { live: true, readOnly });
-      const live = await p.evaluate<number>(`[...document.querySelectorAll("#tables .syncnow")].filter((e) => e.getClientRects().length && /Live \\(replication\\) \\(this table only\\)/.test(e.textContent)).length`);
+      const live = await p.evaluate<number>(`[...document.querySelectorAll("#tables .syncnow")].filter((e) => e.getClientRects().length && /Live \\(replication\\) for this table only/.test(e.textContent)).length`);
       const u = await unfit(p);
       await p.close();
       const what = `${width} px${readOnly ? ", read-only" : ""}`;
-      if (live !== 1) found.push(`${what}: "Live (replication) (this table only)" shown ${live} times`);
+      if (live !== 1) found.push(`${what}: "Live (replication) for this table only" shown ${live} times`);
       if (u.labels < 14) found.push(`${what}: ${u.labels} labels shown`);
       for (const o of u.out) found.push(`${what}: ${o}`);
     }

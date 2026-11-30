@@ -36,7 +36,7 @@ import type { PageNav } from "./ui-nav.ts";
 import { PAGE_READ_ONLY_WHY, pageAllows, pageReadOnlyRefusal, pageWrite, type PageArea } from "./ui-read-only.ts";
 import { maskedUrl, type Source, type SourceFacts, type SourceTable } from "./preflight.ts";
 import { CATALOG_READ_HEADER, type ActRead } from "./source-catalog.ts";
-import { liveColumns, syncChoice, type LiveCheck, type SyncChoice } from "./sync-choice.ts";
+import { liveColumns, POLL_PRESETS, syncChoice, type LiveCheck, type SyncChoice } from "./sync-choice.ts";
 import { liveReadinessFailure } from "./replication-mode.ts";
 import { unreplicable } from "./source-check.ts";
 import { errorJson, nextJson, type Failure, type NextStep } from "./command.ts";
@@ -52,12 +52,12 @@ import { clientLink, postgresFacts } from "./pg-url.ts";
 import type { GeneratedStatus } from "../duck/generated.ts";
 import { catalogTable, copiedColumns, effectiveSync, entryName, everyColumnLeavesOut, parseSourceText, shownPath, type CatalogColumn, type ProjectSource, type SourceFile } from "./sources.ts";
 import { projectWriteState } from "./project.ts";
-import { addEntry, plannedEntry, Refusal, removeEntries, sourceToEdit, type EditCatalog, type EditTarget, type PickResult, type PollMeasure, type RemoveResult } from "./source-edit.ts";
+import { addEntry, planSyncForAll, plannedEntry, Refusal, removeEntries, setSyncForAll, sourceToEdit, type EditCatalog, type EditTarget, type PickResult, type PollMeasure, type RemoveResult } from "./source-edit.ts";
 import { shortageOf, shortageWarning, syncedEstimate, type DiskRoom, type DiskShortage } from "../duck/disk-fit.ts";
 import { notAddedRefusal, PollRefused, type AddedTable, type CopyState, type DiskStatus, type PolledTable, type StreamedAnswer, type StreamStatus } from "../duck/sync.ts";
 import type { StoredFacts } from "../duck/reread.ts";
 import { SyncsByHand, type SyncByHand } from "./sync-by-hand.ts";
-import { agoText, DEFAULT_SYNC, parseAskedSync, syncText, type AskedSync } from "../lib/table-sync.ts";
+import { agoText, DEFAULT_SYNC, parseAskedSync, parseSync, syncText, type AskedSync } from "../lib/table-sync.ts";
 import type { LogBuffer } from "../lib/log-buffer.ts";
 import type { ClientActivity, LedgerRequest, QueryWindow, RequestLedger, UnsupportedSql } from "../duck/requests.ts";
 import { eventLimit, requestFilter, requestFilterText, SLOW_MS, timeOf } from "./request-filter.ts";
@@ -392,7 +392,9 @@ export function runState(ctx: RunContext, copies: readonly CopyState[], stream: 
       shownFile: sources.file ? shownPath(ctx.root, sources.file.file) : null,
       ...(ctx.textOrder ? { textOrder: ctx.textOrder } : {}),
       // every table's sync unless its entry says its own: the file's top `sync:`, or the default when it writes none
-      sync: { default: syncText(sources.file?.sync ?? DEFAULT_SYNC), written: sources.file?.sync != null },
+      sync: { default: syncText(sources.file?.sync ?? DEFAULT_SYNC), written: sources.file?.sync != null,
+        // how many entries say a sync of their own, which they keep when this one changes (the page's Sync for all tables)
+        own: (sources.file?.tables ?? []).filter((e) => e.sync != null).length },
       ...(repl !== null ? { replication: { slot: repl.slot, publication: repl.publication, owned: repl.owned } } : {}) },
     // a sources file edited into a mistake while the run is up: the run copies what it read last, and says so
     // (its way out once: a problem that names mason stop && mason start already, such as a url: whose .env changed, is not
@@ -1148,6 +1150,37 @@ export function createRunServer(ctx: RunContext): http.Server {
             ctx.sourcesChanged(r.removed);
             sendJson(res, 200, { ...r, state: await state(ctx, false, false) });
           }
+        } else if ((method === "GET" || method === "POST") && url.pathname === "/api/sync-all") {
+          // THE SYNC FOR ALL TABLES (issue 1218; src/cli/source-edit.ts planSyncForAll, setSyncForAll): GET says what
+          // setting it would do to each table, before the page saves it; POST writes it, through the one writer. A GET that
+          // names no sync answers the choices: the sync for all tables now, the tables with their own, the polls offered
+          if (method === "GET" && !url.searchParams.has("sync")) {
+            const at = sourceOnDisk(ctx);
+            const top = effectiveSync(at.parsed, undefined);
+            sendJson(res, 200, { now: { value: syncText(top.sync), from: top.from === "file" ? "file" : "default" }, own: at.parsed.tables.filter((e) => e.sync !== null).map((e) => e.table),
+              polls: POLL_PRESETS.map((p) => `poll ${p}`), file: at.file });
+            return;
+          }
+          const asked = method === "GET" ? { sync: url.searchParams.get("sync") ?? undefined, switchOwn: url.searchParams.get("switchOwn") === "1", big: url.searchParams.getAll("big") }
+            : JSON.parse(await readBody(req, 64 * 1024)) as { sync?: unknown; switchOwn?: unknown; big?: unknown };
+          const sync = asked.sync === undefined ? undefined : parseSync(asked.sync);
+          if (sync === undefined || "problem" in sync) throw new Refusal(400, `send { sync, switchOwn?, big? }: sync ${sync === undefined ? "is missing" : `${JSON.stringify(asked.sync)}: ${sync.problem}`}`);
+          if (asked.switchOwn !== undefined && typeof asked.switchOwn !== "boolean") throw new Refusal(400, "switchOwn is true or false");
+          if (asked.big !== undefined && !(Array.isArray(asked.big) && asked.big.every((t) => typeof t === "string"))) throw new Refusal(400, "big is a list of tables (schema.table)");
+          const o = { sync, switchOwn: asked.switchOwn === true, big: (asked.big as string[] | undefined) ?? [] };
+          // checked against the database's tables as they are now
+          if (!await readNow(ctx, req, res)) return;
+          const at = sourceOnDisk(ctx);
+          if (method === "GET") { sendJson(res, 200, { ...planSyncForAll(at.parsed, catalogOf(ctx), o).plan, file: at.file }); return; }
+          const r = setSyncForAll(at, catalogOf(ctx), o);
+          // a file that still replicates a table is held to the start's checks, as an add is, and put back on a refusal
+          const now = r.already || ctx.checkReplication === undefined ? null : parseSourceText(fs.readFileSync(at.file, "utf8"), at.parsed.name, at.file);
+          const refused = now === null || "problems" in now ? null : await ctx.checkReplication!(now);
+          if (refused !== null) { fs.writeFileSync(at.file, at.text); sendFailure(res, statusOf(refused), refused); return; }
+          if (!r.already) ctx.log(`set the sync for all tables to ${r.sync} in ${r.file}${r.changed ? `: ${r.changed} ${r.changed === 1 ? "table's" : "tables'"} sync changed` : ""}`);
+          // only syncs changed: no table's columns are the person's choice now (as a sync alone asked of one table)
+          ctx.sourcesChanged([]);
+          sendJson(res, 200, { ...r, state: await state(ctx, false, false) });
         } else if (method === "POST" && url.pathname === "/api/ui/error") {
           // the web page's own error: where it happened, never its words (src/cli/ui-errors.ts); every field checked
           if (ctx.uiErrors === undefined) { sendFailure(res, 404, { message: "this run records no errors of the web page", code: "not_found" }); return; }
