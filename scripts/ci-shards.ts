@@ -50,8 +50,9 @@ export const isKind = (k: string | undefined): k is Kind => k === "unit" || k ==
  * file's last test line to its own last test line. So a file's load and its hooks count, not only its top-level tests
  * (cli-catalog-read's `before` takes a minute). The largest of 11 runs of 26 November 2026, from 45878942817 to
  * 45908812271, main's 45892390399 and 45908604653 among them: a runner's draw moves a file's time by up to a half, and
- * a shard must fit the slow draw. Only the files that matter are here: a stale number costs balance, never coverage, and
- * a file not listed counts as `REST_UNLISTED`, so a new one lands in the lightest shard. The unit shards are weighed by
+ * a shard must fit the slow draw. cli-table-drop came later (issue 1209), and its number is its span in run 46456314621
+ * (issue 1213). Only the files that matter are here: a stale number costs balance, never coverage, and a file not
+ * listed counts as `REST_UNLISTED`, so a new one lands in the lightest shard. The unit shards are weighed by
  * tests/fixtures/unit-weights.json.
  */
 const REST_WEIGHTS: Readonly<Record<string, number>> = {
@@ -59,6 +60,7 @@ const REST_WEIGHTS: Readonly<Record<string, number>> = {
   "tests/integration/cli-columns-change.itest.ts": 633,
   "tests/integration/cli-column-identity.itest.ts": 496,
   "tests/integration/duck-generated.itest.ts": 331,
+  "tests/integration/cli-table-drop.itest.ts": 325,
   "tests/integration/duck-poll.itest.ts": 319,
   "tests/integration/cli-catalog-read.itest.ts": 311,
   "tests/integration/duck-stream.itest.ts": 253,
