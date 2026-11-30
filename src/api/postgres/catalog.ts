@@ -834,7 +834,6 @@ export class PgCatalog {
    *  (`#leaveOut`): what `probe` decides by without a start (`catalogVerdict`, issue 1206) */
   #facts: CatalogFacts | null = null;
   readonly #missing = new Set<string>();
-  #boots = 0;
   /** each table's left-out line as last said, by `tableKey`: said again only when its reason changes, or once it was held between */
   readonly #told = new Map<string, string>();
 
@@ -948,7 +947,6 @@ export class PgCatalog {
     let schema = asked;
     const refusedBy = new Map<string, string>();
     const db = new CatalogWorker();
-    this.#boots++;
     for (;;) {
       const owned = catalogDdlOwned(schema);
       let started: Extract<Reply, { ok: true }>;
@@ -1036,10 +1034,6 @@ export class PgCatalog {
 
   /** the catalog's own facts (`CatalogFacts`), once a start has read them */
   get facts(): CatalogFacts | null { return this.#facts; }
-
-  /** how many instances were booted: what a start costs (issue 1206), read by the tests */
-  get boots(): number { return this.#boots; }
-
   /**
    * WHETHER THE CATALOG HOLDS EACH TABLE OF A SCHEMA, asked before any of them is said to be served (issue 1197: every
    * table was said synced while the catalog refused them all). The schema replaces the catalog's, the instance starts,

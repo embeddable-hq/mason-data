@@ -435,13 +435,23 @@ const ordinary: PgSchema = {
   ],
 };
 
+/** what `work` costs in boots of the catalog: each is a worker thread of its own (catalog.ts `CatalogWorker`), counted
+ *  by the process's `worker` event, so the count reads the same at any commit */
+async function boots<T>(work: () => Promise<T>): Promise<[T, number]> {
+  let n = 0;
+  const made = (): void => { n++; };
+  process.on("worker", made);
+  try { return [await work(), n]; } finally { process.off("worker", made); }
+}
+
 test("one start of the catalog finds every table it refuses, never a boot for each (issue 1206)", async () => {
   // four tables the catalog refuses, beside tables it holds: one boot, as a start with none
   const lines: string[] = [];
   const own = new PgCatalog({ database: "shop", tables: [orders, oid8Table("odd0"), customers, oid8Table("odd1"), regions, oid8Table("odd2", "stats"), oid8Table("odd3")] }, { log: (l) => lines.push(l) });
   try {
-    assert.deepEqual(rowsOf(await own.run(simpleQuery("SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM regions)"))), [["0", "0"]]);
-    assert.equal((own as unknown as { boots?: number }).boots, 1, "one boot for the start, whatever it left out");
+    const [served, booted] = await boots(() => own.run(simpleQuery("SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM regions)")));
+    assert.deepEqual(rowsOf(served), [["0", "0"]]);
+    assert.equal(booted, 1, "one boot for the start, whatever it left out");
     assert.deepEqual([...own.leftOut], [["public.odd0", oid8Why], ["public.odd1", oid8Why], ["stats.odd2", oid8Why], ["public.odd3", oid8Why]]);
     // what it holds is what a start of those tables alone holds: the foreign keys between them too, and nothing of a table left out
     assert.deepEqual(rowsOf(await own.run(simpleQuery("SELECT conname FROM pg_constraint WHERE contype = 'f' ORDER BY 1"))), [["orders_customer_id_fkey"], ["orders_referrer_id_fkey"], ["orders_region_code_fkey"]]);
@@ -451,42 +461,38 @@ test("one start of the catalog finds every table it refuses, never a boot for ea
     assert.equal(own.holds({ database: "shop", tables: [orders, regions] }), false);
     // a start of no table refused after one that refused: still one boot each
     await own.stop();
-    await own.run(simpleQuery("SELECT 1"));
-    assert.equal((own as unknown as { boots?: number }).boots, 2);
+    assert.equal((await boots(() => own.run(simpleQuery("SELECT 1"))))[1], 1);
     assert.equal(lines.filter((l) => l.includes("is left out")).length, 4, "each said once");
   } finally { await own.stop(); }
 });
 
 test("a check of the tables the catalog's facts decide starts no catalog, and what they decide is what a start answers (issue 1206)", async () => {
-  const verdict = (catalogModule as { catalogVerdict?: (s: PgSchema, f: unknown, m: ReadonlySet<string>) => ReadonlyMap<string, string> | null }).catalogVerdict;
-  assert.ok(verdict !== undefined, "catalog.ts decides a check by the catalog's facts");
   const own = new PgCatalog({ database: "shop", tables: [] }, { log: () => undefined });
   const started = async (s: PgSchema): Promise<ReadonlyMap<string, string>> => {
     const fresh = new PgCatalog(s, { log: () => undefined });
     try { await fresh.run(simpleQuery("SELECT 1")); return fresh.leftOut; } finally { await fresh.stop(); }
   };
-  const boots = (): number | undefined => (own as unknown as { boots?: number }).boots;
   try {
     // the first check reads the facts, at a start: there is none to read them from before
-    assert.deepEqual([...await own.probe(schema)], []);
-    assert.equal(boots(), 1);
-    const facts = (own as unknown as { facts: unknown }).facts;
-    assert.ok(facts !== null);
-    // every shape the facts decide is held, and a start of the catalog holds them all
+    const [first, firstBoots] = await boots(() => own.probe(schema));
+    assert.deepEqual([[...first], firstBoots], [[], 1]);
+    // every shape the facts decide is held, with no start; and a start of the catalog holds them all
     const all: PgSchema = { ...ordinary, tables: [...schema.tables, ...ordinary.tables] };
-    assert.deepEqual(verdict(all, facts, new Set()), new Map());
-    assert.deepEqual([...await own.probe(all)], []);
-    assert.equal(boots(), 1, "decided by the facts: no start");
+    const [held, heldBoots] = await boots(() => own.probe(all));
+    assert.deepEqual([[...held], heldBoots], [[], 0], "decided by the facts: no start");
     assert.equal(own.started, false);
     assert.deepEqual([...await started(all)], [], "a start holds every table the facts said it holds");
+    const verdict = (catalogModule as { catalogVerdict?: (s: PgSchema, f: unknown, m: ReadonlySet<string>) => ReadonlyMap<string, string> | null }).catalogVerdict!;
+    const facts = (own as unknown as { facts: unknown }).facts;
+    assert.deepEqual(verdict(all, facts, new Set()), new Map());
     // a type the catalog does not know: a start, which learns that it lacks it; then decided without one
     assert.equal(verdict({ ...all, tables: [...all.tables, oid8Table("odd")] }, facts, new Set()), null);
-    assert.deepEqual([...await own.probe({ ...all, tables: [...all.tables, oid8Table("odd")] })], [["public.odd", oid8Why]]);
-    assert.equal(boots(), 2);
+    const [learnt, learntBoots] = await boots(() => own.probe({ ...all, tables: [...all.tables, oid8Table("odd")] }));
+    assert.deepEqual([[...learnt], learntBoots], [[["public.odd", oid8Why]], 1]);
     const withOdd: PgSchema = { ...all, tables: [...all.tables, oid8Table("odd"), oid8Table("odder", "stats"),
       { name: "joined", primaryKey: ["id"], joins: [{ name: "odd", table: "odd", on: ["id", "o"], relationship: "many_to_one" }], columns: [{ name: "id", type: "int8" }] }] };
-    const decided = await own.probe(withOdd);
-    assert.equal(boots(), 2, "decided by the facts and the type it said it lacks: no start");
+    const [decided, decidedBoots] = await boots(() => own.probe(withOdd));
+    assert.equal(decidedBoots, 0, "decided by the facts and the type it said it lacks: no start");
     assert.deepEqual([...decided], [["public.odd", oid8Why], ["stats.odder", oid8Why]]);
     assert.deepEqual([...await started(withOdd)], [...decided], "a start leaves out what the facts said, in the same words");
     // FAIL CLOSED: what the facts cannot tell is asked of a start, each shape below on its own
@@ -510,8 +516,8 @@ test("a check of the tables the catalog's facts decide starts no catalog, and wh
     ];
     for (const [what, table] of undecided) assert.equal(verdict({ ...all, tables: [...all.tables, table] }, facts, new Set(["oid8"])), null, what);
     // and one of them asked: a start, which answers in the catalog's words
-    assert.deepEqual([...await own.probe({ ...schema, tables: [...schema.tables, undecided[0]![1]] })], [["public.twice", 'its definition was refused (column "a" specified more than once)']]);
-    assert.equal(boots(), 3);
+    const [asked, askedBoots] = await boots(() => own.probe({ ...schema, tables: [...schema.tables, undecided[0]![1]] }));
+    assert.deepEqual([[...asked], askedBoots], [[["public.twice", 'its definition was refused (column "a" specified more than once)']], 1]);
   } finally { await own.stop(); }
 });
 
