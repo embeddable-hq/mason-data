@@ -632,6 +632,15 @@ paths:
 - **A literal or a parameter of a held type is Postgres's text of it** (`pgEvalSync`, `readParameters`), so `'0800.2b01.0203'`
   equals the column. A money's text is the source's lc_monetary's, which no other Postgres writes, so its literal
   is refused (`literal: false`).
+- **A literal or a parameter of a held type is written as the SOURCE writes it** (`SourceForms`, src/duck/held-types.ts,
+  from the version the start reads; issue 1198). Why: Postgres 19 writes a `pg_lsn` as `0/016B3748` where the catalog's
+  18 writes `0/16B3748`, so `=` found no row and `<>` every row.
+- **A statement the catalog answers prints a short pg_lsn in 18's form, and reads its text in that form** (the
+  decided difference `source-text-form`): one of no table, as on main, and one of pg_catalog's tables. One of no
+  table that orders text under a collation other than C is the synced data's, as on main, and writes it as the source
+  does. Why the rest stay the catalog's: routed to the synced data, statements of no table had their other values answered
+  wrongly with no error, and a refusal of the ones that print a short pg_lsn turned away ones the catalog answers
+  right (the owner's decision on PR 1201). ("A source's text form of a type")
 - **An array parameter is read by Postgres's own array_in, never by the engine's cast of its text** (issue 983:
   node-pg binds `'{"1","3"}'`, which DuckDB's cast cannot read). `PARAM_ARRAYS` (src/duck/held-types.ts) is the one
   list: `readParameters` reads the value in the catalog into the JSON of its elements' texts, `param` binds it as a
