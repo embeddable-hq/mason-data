@@ -2,6 +2,22 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
 
 ## What was wrong and is now right
 
+- **On a Postgres 19 source, a query that compared a `pg_lsn` column with a value gave wrong answers.** Postgres 19
+  writes a `pg_lsn` with 8 hex digits after the slash (`0/016B3748`, where 18 wrote `0/16B3748`). So `=` and `IN`
+  found no rows, and `<>` returned every row. A `pg_lsn` value written in such a query came back in 18's form. Now, in
+  a query that reads a synced table, a `pg_lsn` value or parameter is compared and printed as your database writes it,
+  whichever form you write it in. A Postgres 18 source answers as before. Some gaps remain:
+  - A `pg_lsn[]` parameter is still read as you send it.
+  - Most queries that read no synced table are answered as before, by Mason's own Postgres 18. That covers a query
+    of no table, unless it sorts or compares text under a collation other than C, and a query of `pg_catalog`'s
+    tables. On Postgres 19 such a query writes a `pg_lsn` with fewer than 8 digits after the slash in 18's form,
+    whether you write it, bind it as a parameter or compute it. `SELECT '0/1'::pg_lsn` gives `0/1`, where your
+    database gives `0/00000001`. Anything that reads that text differs too, such as `'0/1'::pg_lsn::text =
+    '0/00000001'`, `length(…)` or md5. Comparisons of `pg_lsn` values, and values with 8 digits after the slash, are
+    right. To get your database's form, select the value beside a synced table.
+  - If you upgrade your database from 18 to 19 in place, restart Mason afterwards. Rows synced before the upgrade
+    keep 18's form until they change, and no `mason sync` reads an unchanged row again. To sync every table again
+    from the start, run `mason destroy` and then `mason start`.
 - **A table synced with `sync: replication` lost the changes made to it while it was renamed on the database.** A row
   inserted, updated or deleted while the table had another name never reached the synced data, even after the table
   was renamed back and Mason restarted. All the while, `mason status` said the stream was current and `mason sync` said

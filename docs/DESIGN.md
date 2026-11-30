@@ -1134,6 +1134,57 @@ a function Postgres has, and the rewrite answered the length of its text. A lite
 lc_monetary's. And pgjdbc asks for `timetz`, `point` and `box` in binary once a statement has run five times, which a BI
 tool's repeated query does: those three have their binary form, and any other is refused by name.
 
+### A source's text form of a type (issue 1198, 2026-11-26)
+
+A trial against Postgres 19.0 found that 19 writes a `pg_lsn`'s low half as 8 hex digits (`0/016B3748`, `1/00000000`),
+where 18 writes `0/16B3748` and `1/0`. Its release notes don't say so. The copy holds the source's text of a held type,
+and a literal is the catalog Postgres's text of it. The catalog is PGlite 18, so on a 19 source one value had two
+spellings. `=` and `IN` found no rows, `<>` found every row, and a literal in a `VALUES` printed in 18's form. CI's
+oracle met it in all three legs when it ran against `postgres:19`.
+
+The class is a source whose text form for a type differs from the catalog Postgres's. The decision is to write a
+literal or a parameter as the source writes it (`SourceForms`, src/duck/held-types.ts), from the version the start
+reads. Each value then has one text in the copy and in the statement, so comparing the text compares the value. This
+keeps every answer main gave on an 18 source, where nothing changes. Comparing by a key in the engine instead would
+have needed the same rewrite at every reader (`=`, IN, a join, DISTINCT, GROUP BY, a set operation), and the output
+would still need the source's form.
+
+A statement of no table is the catalog's, which prints its own form. The first version sent every such statement that
+named a `pg_lsn` to the synced data. Its review found that wrong in two ways. The synced data passes some constructs
+through untranslated: beside the `pg_lsn`, an inet printed as a struct's text, a jsonb as written, and a NaN numeric
+as text. And it refuses or fails on what the catalog answers: `version()`, `pg_catalog.length`, `char 'abc'`,
+`FROM (SELECT)`, `pg_lsn + 1`, a binary parameter. Main answered all of those right for a value whose low half
+already has 8 digits. The second version took the "case" route's guards: only a case mapping's types beside the
+`pg_lsn`, nothing of the server or the session, and a run that succeeds. Its review found seven statements the synced
+data still answered wrongly with no error: `greatest` and `least` of two `pg_lsn` and a row comparison, by their text;
+`substr('abcdef', -1, 3)`; a reversed combining mark; a two-dimensional array; and with the allowlist off, CASE,
+BETWEEN and `<` of `pg_lsn`. No guard of types can see those.
+
+So the owner decided (2026-11-26) that a statement of no table is the catalog's, exactly as on main. The third version
+then refused, on a source whose form differs, a statement of no table that would print a short `pg_lsn` constant in
+the catalog's form. Its review found that it turned away about 25 statements the catalog answers right. Some print an
+8-digit value, or never the short one (`greatest('0/1'::pg_lsn, 'A/B374D848')`, `max`). Some read the text in a way
+its form does not change (`IS NOT NULL`, `length(…) > 0`). Some print nothing (`WHERE false`, `LIMIT 0`). Some meet
+Postgres's own error first (`1 / 0`). A binary result was refused too, whose bytes are the same under both forms.
+
+So the owner decided (2026-11-30) to drop the refusal. A statement of no table answers exactly as on main: the
+catalog's, but for one that orders text under a collation other than C, which the synced data answers in the source's
+form. On a 19 source a statement the catalog answers (of no table, or of pg_catalog's tables) prints a short `pg_lsn`
+in 18's form, whether written, bound as a parameter or computed, and what reads its text (`::text = …`, length, md5)
+reads 18's form too. That is the decided
+difference `source-text-form` (src/duck/gaps.ts), held by `tests/duck-source-forms.test.ts`, since the oracle runs
+against 18. The way out is to select the value beside a synced table. A value of every other built-in held type was
+compared between 18 and 19, and only `pg_lsn` differs.
+
+What it does not cover is a source upgraded in place from 18 to 19, under a project that was synced before.
+- The forms are read at the start, so a run that stays up through the upgrade still writes literals in 18's form.
+  A restart reads 19.
+- pg_upgrade keeps every row's xmin, so the poll reads no unchanged row again. The same holds for `mason sync` of a
+  `sync: off` table. A streamed table gets only the rows that change. So every row no change has touched since keeps
+  18's text, beside 19's in the rows that changed.
+- A generated table built from such rows keeps their text too.
+- Mason does not detect any of this. `mason destroy` and then `mason start` syncs every table again from the start.
+
 ### The names Mason invents (issue 1024, 2026-11-16)
 
 The rewrite writes names of its own into the SQL it sends the engine. Each was a fixed `__mason_…` name, and a source
