@@ -159,7 +159,8 @@ followed close it. The icons are Lucide's (ISC), vendored whole under `src/web/v
   - **Same as all tables (now: …)**, first: the table follows the sync for all tables (the file's top `sync:`, else
     Off). Saving it sends `sync: "default"` (`mason add <table> --sync default`), which takes the entry's own `sync:`
     off. It is the current choice whenever the table has no `sync:` of its own. When the sync for all tables is Live
-    and this table fails a Live check, it is shown disabled with the checks it fails. For a big table under a polling
+    and this table fails a Live check, it is shown disabled with the checks it fails, unless it is the current choice
+    already. For a big table under a polling
     default it shows that poll's cost and asks before saving, as a poll does. A line under it, "Or set this table on
     its own:", leads the choices below, each of which sets this table alone: Off then means off for this table,
     whatever the sync for all tables is, and each is the current choice only while it is the table's own.
