@@ -8,10 +8,13 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   a query that reads a synced table, a `pg_lsn` value or parameter is compared and printed as your database writes it,
   whichever form you write it in. A Postgres 18 source answers as before. Some gaps remain:
   - A `pg_lsn[]` parameter is still read as you send it.
-  - A query that reads no table is answered as before, by Mason's own Postgres 18. So on Postgres 19 it prints a
-    `pg_lsn` with fewer than 8 digits after the slash in 18's form, whether you write it, bind it as a parameter or
-    compute it: `SELECT '0/1'::pg_lsn` gives `0/1`, where your database gives `0/00000001`. Comparisons and values
-    with 8 digits after the slash are right. To get your database's form, select the value beside a synced table.
+  - Most queries that read no synced table are answered as before, by Mason's own Postgres 18. That covers a query
+    of no table, unless it sorts or compares text under a collation other than C, and a query of `pg_catalog`'s
+    tables. On Postgres 19 such a query writes a `pg_lsn` with fewer than 8 digits after the slash in 18's form,
+    whether you write it, bind it as a parameter or compute it. `SELECT '0/1'::pg_lsn` gives `0/1`, where your
+    database gives `0/00000001`. Anything that reads that text differs too, such as `'0/1'::pg_lsn::text =
+    '0/00000001'`, `length(…)` or md5. Comparisons of `pg_lsn` values, and values with 8 digits after the slash, are
+    right. To get your database's form, select the value beside a synced table.
   - If you upgrade your database from 18 to 19 in place, restart Mason afterwards. Rows synced before the upgrade
     keep 18's form until they change, and no `mason sync` reads an unchanged row again. To sync every table again
     from the start, run `mason destroy` and then `mason start`.

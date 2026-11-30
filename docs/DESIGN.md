@@ -1104,8 +1104,11 @@ the catalog's form. Its review found that it turned away about 25 statements the
 its form does not change (`IS NOT NULL`, `length(…) > 0`). Some print nothing (`WHERE false`, `LIMIT 0`). Some meet
 Postgres's own error first (`1 / 0`). A binary result was refused too, whose bytes are the same under both forms.
 
-So the owner decided (2026-11-30) to drop the refusal. A statement of no table answers exactly as on main. On a 19
-source it prints a short `pg_lsn` in 18's form, whether written, bound as a parameter or computed. That is the decided
+So the owner decided (2026-11-30) to drop the refusal. A statement of no table answers exactly as on main: the
+catalog's, but for one that orders text under a collation other than C, which the synced data answers in the source's
+form. On a 19 source a statement the catalog answers (of no table, or of pg_catalog's tables) prints a short `pg_lsn`
+in 18's form, whether written, bound as a parameter or computed, and what reads its text (`::text = …`, length, md5)
+reads 18's form too. That is the decided
 difference `source-text-form` (src/duck/gaps.ts), held by `tests/duck-source-forms.test.ts`, since the oracle runs
 against 18. The way out is to select the value beside a synced table. A value of every other built-in held type was
 compared between 18 and 19, and only `pg_lsn` differs.
