@@ -156,6 +156,28 @@ export function parseSync(v: unknown): TableSync | { problem: string } {
   return { problem: meant !== null ? `${mode} is not a sync — did you mean \`${meant}\`? Write ${SYNC_FORMS}` : `${mode} is not a sync: write ${SYNC_FORMS}` };
 }
 
+/** What `mason add --sync default` and `/api/pick`'s `sync: "default"` ask (issue 1217): the table's own `sync:` taken
+ *  off its entry, so it follows the file's top `sync:` (or `off`, when the file writes none). It is never a value of
+ *  `sync:` itself: the sources file says it by writing nothing. */
+export const FOLLOW_DEFAULT = "default";
+/** A sync asked of one table: its own, or the file's (`{ mode: "default" }`, its own taken off). */
+export type AskedSync = TableSync | { mode: "default" };
+/** what the command line and the page may ask for a table's sync, said where one is wrong */
+export const ASKED_SYNC_FORMS = `${FOLLOW_DEFAULT} (the file's, for all tables), ${SYNC_FORMS}`;
+
+/**
+ * A SYNC ASKED OF ONE TABLE, read by ONE grammar at both entrances (`mason add --sync`, `/api/pick`'s `sync`): `default`,
+ * or a `sync:` value as the file reads it (`parseSync`). A wrong one says every form, `default` included.
+ */
+export function parseAskedSync(v: unknown): AskedSync | { problem: string } {
+  if (typeof v === "string" && v.trim() === FOLLOW_DEFAULT) return { mode: "default" };
+  const s = parseSync(v);
+  return "problem" in s ? { problem: s.problem.replace(SYNC_FORMS, ASKED_SYNC_FORMS) } : s;
+}
+
+/** an asked sync as it is written on a command line or in `/api/pick`'s body: `default`, `off`, `poll 30s` */
+export const askedText = (s: AskedSync): string => s.mode === "default" ? FOLLOW_DEFAULT : syncText(s);
+
 /** a sync for a person: `off`, `polled every 30s`, `replicated` */
 export function syncWords(s: TableSync): string {
   return s.mode === "off" ? "off" : s.mode === "replication" ? "replicated" : `polled every ${s.every}`;

@@ -103,7 +103,7 @@ tables:
 ```
 
 - `mason add orders --columns id,status,total` syncs only those columns. `mason add orders --sync "poll 30s"` sets
-  how the table stays up to date.
+  how the table stays up to date. `--sync default` puts it back on the sync set for all tables.
 - `mason add` leaves out columns that look like secrets (`password`, `token`, `api_key`, …), and lists them under
   `exclude:`. Name one with `--include` to sync it.
 - `references:` says how a table joins the others. It lists the table's foreign keys, on the table that holds them.

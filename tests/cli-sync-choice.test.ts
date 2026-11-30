@@ -283,6 +283,70 @@ test("each choice saved by POST /api/pick with keep: only the entry's sync: line
   fs.writeFileSync(sourceFile, FILE_TEXT);
 });
 
+test("Same as all tables (issue 1217): the choice says the sync for all tables; saved as sync: \"default\" it takes the entry's own sync: off, and the table follows the file's as that changes — Off saved on its own stays when it changes", async () => {
+  const top = (sync: string | null) => FILE_TEXT.replace("tables:\n", `${sync === null ? "" : `sync: ${sync}\n`}tables:\n`);
+  try {
+    fs.writeFileSync(sourceFile, top("poll 1h").replace("  orders: {}\n", "  orders:\n    sync: poll 5m\n"));
+    const before = await syncOf("public.orders");
+    assert.deepEqual([before.sync, before.default], [{ value: "poll 5m", from: "entry" }, { value: "poll 1h", from: "file", cost: null }]);
+    // a big table under a polling file: that poll's cost, as each preset's
+    const big = (await syncOf("public.events")).default;
+    assert.equal(big.value, "poll 1h");
+    assert.equal(big.cost.rows, 40_000_000);
+    assert.equal(big.cost.everySeconds, Math.max(3600, 4 * big.cost.scanSeconds));
+    // saved: its own sync: line taken off, the rest as it was
+    const r = await save("public.orders", "default");
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(JSON.parse(r.text).sync, { value: "poll 1h", from: "file" });
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), top("poll 1h"));
+    assert.deepEqual((await syncOf("public.orders")).sync, { value: "poll 1h", from: "file" });
+    // the state says it has no sync: of its own, beside the sync for all tables
+    const state = JSON.parse((await call("GET", "/api/state")).text) as { source: { sync: unknown }; tables: Array<{ table: string; entry?: { sync?: unknown } }> };
+    assert.deepEqual(state.source.sync, { default: "poll 1h", written: true });
+    assert.equal(state.tables.find((t) => t.table === "public.orders")!.entry!.sync, null);
+    // the file's changes: the table follows it, to off when the file writes none
+    fs.writeFileSync(sourceFile, top("poll 15m"));
+    assert.deepEqual((await syncOf("public.orders")).sync, { value: "poll 15m", from: "file" });
+    fs.writeFileSync(sourceFile, top(null));
+    assert.deepEqual([(await syncOf("public.orders")).sync, (await syncOf("public.orders")).default], [{ value: "off", from: "default" }, { value: "off", from: "default", cost: null }]);
+    // OFF ON ITS OWN pins it: sync: off on its entry, off whatever the file's sync: becomes
+    fs.writeFileSync(sourceFile, top("poll 1h"));
+    assert.equal((await save("public.orders", "off")).status, 200);
+    assert.ok(fs.readFileSync(sourceFile, "utf8").includes("  orders:\n    sync: off\n"), fs.readFileSync(sourceFile, "utf8"));
+    fs.writeFileSync(sourceFile, fs.readFileSync(sourceFile, "utf8").replace("sync: poll 1h\n", "sync: poll 5m\n"));
+    assert.deepEqual((await syncOf("public.orders")).sync, { value: "off", from: "entry" });
+    const s2 = JSON.parse((await call("GET", "/api/state")).text) as { tables: Array<{ table: string; entry?: { sync?: unknown } }> };
+    assert.equal(s2.tables.find((t) => t.table === "public.orders")!.entry!.sync, "off");
+    // a wrong sync names default among the forms
+    const wrong = await save("public.orders", "defualt");
+    assert.equal(wrong.status, 400);
+    assert.match(JSON.parse(wrong.text).failure.message, /write default \(the file's, for all tables\), off, poll <interval>/);
+  } finally { fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
+test("Same as all tables under a file whose sync: is replication reads the database's checks again at save, as Live does: one that fails is refused, the file untouched (issue 1217)", async () => {
+  // the tables replication cannot keep (logs: a key:, audit: REPLICA IDENTITY NOTHING) polled on their own entries
+  const text = FILE_TEXT.replace("tables:\n", "sync: replication\ntables:\n").replace("  orders: {}\n", "  orders:\n    sync: poll 5m\n")
+    .replace("    key: [id]\n", "    key: [id]\n    sync: poll 5m\n").replace("  audit: {}\n", "  audit:\n    sync: poll 5m\n");
+  try {
+    fs.writeFileSync(sourceFile, text);
+    databaseChecks = [{ name: "replication role", state: "refused", detail: "mason_reader may not open a replication connection", sql: "ALTER ROLE mason_reader WITH REPLICATION;" }];
+    const before = checked;
+    const r = await save("public.orders", "default");
+    assert.equal(r.status, 409, r.text);
+    assert.equal(checked, before + 1, "read again at save");
+    assert.equal(JSON.parse(r.text).failure.message, "orders cannot be kept current by logical replication from app: replication role");
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), text, "nothing written");
+    // the table's own refusal is mason add's, naming the sync for all tables
+    const keyless = await call("POST", "/api/pick", { body: { table: "public.logs", picked: true, sync: "default", keep: true } });
+    assert.equal(keyless.status, 400, keyless.text);
+    assert.match(JSON.parse(keyless.text).failure.message, /^public\.logs cannot be kept current by logical replication, the sync the sources file sets for all tables: it has no primary key/);
+    databaseChecks = [{ name: "wal_level", state: "ok", detail: "logical" }];
+    assert.equal((await save("public.orders", "default")).status, 200);
+    assert.ok(fs.readFileSync(sourceFile, "utf8").includes("  orders: {}\n"));
+  } finally { databaseChecks = [{ name: "wal_level", state: "ok", detail: "logical" }]; fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
 test("saving Live reads the database's checks AGAIN: one that fails since the choice opened is refused in mason start's words, the file untouched", async () => {
   assert.equal((await syncOf("public.orders")).live.allowed, true, "Live allowed when the choice opened");
   try {

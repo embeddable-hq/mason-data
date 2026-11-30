@@ -18,7 +18,7 @@ import type { SourceTable } from "./preflight.ts";
 import { addedTables, catalogTable, chooseColumns, clashReason, copiedColumns, declaredReferences, editProblem, effectiveSync, entryComments, entryFields, entryName, entryProblems, everyColumnLeavesOut, findEntry, noKeyReason, parseSourceText, sourceFailure, sourceFileNames, sourcesDir,
   referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
   type Reference, type TableEntry, type WrittenEntry } from "./sources.ts";
-import { BIG_TABLE_ROWS, COSTLY_POLL_ROWS, COSTLY_POLL_SECONDS, syncText, type TableSync } from "../lib/table-sync.ts";
+import { BIG_TABLE_ROWS, COSTLY_POLL_ROWS, COSTLY_POLL_SECONDS, syncText, type AskedSync, type TableSync } from "../lib/table-sync.ts";
 import { projectWriteRefusal } from "./project.ts";
 import { DISK_SHORT, diskFit, diskShortWords, syncedEstimate, type DiskFit, type DiskRoom, type DiskUnknown } from "../duck/disk-fit.ts";
 import { relationKey } from "../lib/relation-key.ts";
@@ -259,7 +259,8 @@ export function diskRefusal(f: DiskFit): Refusal {
  * `key` the columns a table with no primary key is copied by. The entry and the file's other entries must hold against
  * the database first: an edit is never written over a file the next read would refuse.
  *
- * ITS SYNC (`o.sync`, --sync): written on the entry as its own `sync:`; else an entry's own is kept; else a NEW entry
+ * ITS SYNC (`o.sync`, --sync): written on the entry as its own `sync:` — or, asked as `default` (`--sync default`, the
+ * page's "Same as all tables"; issue 1217), its own `sync:` taken off, so it follows the file's; else an entry's own is kept; else a NEW entry
  * follows the file's default — unless the table is over `BIG_TABLE_ROWS` and that default polls, when the entry is
  * written `sync: off` and said (`bigOff`): a poll scans its table whole — or the default is `replication` and the table
  * cannot be (a `--key` table, REPLICA IDENTITY NOTHING), when it is written `sync: poll 5m` and said why (`notReplicated`;
@@ -268,7 +269,7 @@ export function diskRefusal(f: DiskFit): Refusal {
  * line is written (`withEntrySync`: its comments too).
  */
 export function addEntry(at: EditTarget, db: EditCatalog, table: string, columns: readonly string[] = ["*"], key: readonly string[] | null = null,
-  o: { sync?: TableSync; keep?: boolean; yes?: boolean } = {}): PickResult {
+  o: { sync?: AskedSync; keep?: boolean; yes?: boolean } = {}): PickResult {
   const t = db.tables.find((x) => x.source === table);
   if (!t) throw new Refusal(404, `${table} is not a table of ${db.database} that this user can read`);
   const p = plannedEntry(at.parsed, db, t, columns, key, o, () => othersHold(at, db, [table], `add ${entryName(table)}`));
@@ -410,7 +411,7 @@ function plannedReferences(file: SourceFile, db: EditCatalog, t: SourceTable, en
  * the sync is checked.
  */
 export function plannedEntry(file: SourceFile, db: EditCatalog, t: SourceTable, columns: readonly string[] = ["*"], key: readonly string[] | null = null,
-  o: { sync?: TableSync; keep?: boolean } = {}, others: () => void = () => {}): PlannedEntry {
+  o: { sync?: AskedSync; keep?: boolean } = {}, others: () => void = () => {}): PlannedEntry {
   const table = t.source;
   if (key !== null && t.key.length) throw new Refusal(400, `${table} has a primary key (${t.key.join(", ")}), which Mason keys it by: leave --key out`);
   const was = file.tables.find((e) => e.table === table);
@@ -443,12 +444,20 @@ export function plannedEntry(file: SourceFile, db: EditCatalog, t: SourceTable, 
   const notReplicated = o.sync === undefined && (was?.sync ?? null) === null && fileSync.mode === "replication" ? unreplicable : null;
   // --sync replication asked of one: refused with the COMMAND to run (the person is at it), its own flags kept — the
   // file's words are for an entry written by hand (src/cli/sources.ts entryProblems)
-  if (o.sync?.mode === "replication" && unreplicable !== null) {
+  // So is --sync default under a file whose sync: is replication (issue 1217): the person asked for the file's sync, and
+  // it cannot keep this table. Its own sync: stays as it was, and the refusal says the line that polls it
+  const followsReplication = o.sync?.mode === "default" && fileSync.mode === "replication";
+  if ((o.sync?.mode === "replication" || followsReplication) && unreplicable !== null) {
     const rest = columns.filter((c) => c !== "*");
     const flags = keep ? "" : `${columns.includes("*") ? (rest.length ? ` --include ${rest.join(",")}` : "") : ` --columns ${rest.join(",")}`}${key !== null ? ` --key ${key.join(",")}` : ""}`;
-    throw new Refusal(400, `${table} cannot be kept current by logical replication: ${unreplicable} — mason add ${entryName(table)}${flags} --sync "poll 5m" polls it instead`);
+    throw new Refusal(400, `${table} cannot be kept current by logical replication${followsReplication ? ", the sync the sources file sets for all tables" : ""}: ` +
+      `${unreplicable} — mason add ${entryName(table)}${flags} --sync "poll 5m" polls it instead`);
   }
-  const sync: TableSync | null = o.sync ?? was?.sync ?? (bigOff ? { mode: "off" } : notReplicated !== null ? { mode: "poll", every: "5m", seconds: 300 } : null);
+  // --sync default: no sync: of its own, whatever it had, so it follows the file's (issue 1217); else the one asked,
+  // else its own, else none — but a new big table under a polling default, or one replication cannot keep under a
+  // replicating default
+  const sync: TableSync | null = o.sync?.mode === "default" ? null
+    : o.sync ?? was?.sync ?? (bigOff ? { mode: "off" } : notReplicated !== null ? { mode: "poll", every: "5m", seconds: 300 } : null);
   const bare = { name: was?.name ?? entryName(table), table, columns: chosen.columns, exclude: chosen.exclude, key: keep ? was.key : key === null ? null : [...key], sync };
   // its references (issue 1143): only its sync asked, they stay as they are; else the foreign keys the database declares
   const refs = keep ? { own: was.references ?? [], after: [...file.tables.filter((e) => e.table !== table), { ...bare, ...(was.references ? { references: was.references } : {}) }],
