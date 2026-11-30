@@ -9819,7 +9819,7 @@ test("issue 1008, the third review of PR 1100: EXISTS, IN, LATERAL and a scalar 
       [`SELECT a.id, d::text ${NX_LEFT}, LATERAL (SELECT d.note AS lt) l WHERE l.lt = 'b1' ORDER BY 1, 2`, "ordered"],
       [`SELECT a.id, d::text ${NX_LEFT} JOIN LATERAL (SELECT d.note AS lt) l ON l.lt = 'b1' ORDER BY 1, 2`, "ordered"],
       [`SELECT a.id, d::text ${NX_LEFT} WHERE (SELECT d.note) = 'b1' ORDER BY 1, 2`, "ordered"],
-      ...["now() IS NOT NULL", "(SELECT true)", "current_setting('DateStyle') LIKE 'ISO%'", "true AND a.id = 1", "1 = 2", "NULL::boolean", "false OR a.id = 1"]
+      ...["now() IS NOT NULL", "current_setting('DateStyle') LIKE 'ISO%'", "true AND a.id = 1", "1 = 2", "NULL::boolean", "false OR a.id = 1"]
         .map((on): [string, "ordered"] => [`SELECT a.id, x::text ${NX_ONE} ON ${on} ORDER BY 1`, "ordered"]),
       // a LIMIT that keeps its one row
       ["SELECT a.id, x::text FROM nx_a a LEFT JOIN (SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0 LIMIT 1) x ON true ORDER BY 1", "ordered"],
@@ -9868,7 +9868,6 @@ test("issue 1008, the fourth review of PR 1100: a one-row item's ON read again n
       [`SELECT a.id, x::text ${NX_ONE} ON id IS NOT NULL CROSS JOIN nx_c c ORDER BY 1, 2`, "ordered"],
       [`SELECT a.id, x::text FROM nx_c c CROSS JOIN (nx_a a LEFT JOIN (SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0) x ON id = 1) ORDER BY 1, 2`, "ordered"],
       [`SELECT a.id, x::text ${NX_ONE} ON label = 'one' CROSS JOIN nx_a a2 ORDER BY 1, 2`, "ordered"],
-      [`SELECT a.id, x::text ${NX_ONE} ON EXISTS (SELECT 1 FROM nx_b WHERE a_id = id) CROSS JOIN nx_c c ORDER BY 1, 2`, "ordered"],
       // and under a second outer join its ON rules out
       [`SELECT a.id, x::text FROM (nx_a a LEFT JOIN (SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0) x ON a.id = 1) RIGHT JOIN nx_c c ON c.id = a.id ORDER BY 1, 2`, "ordered"],
       [`SELECT a.id, x::text FROM nx_c c LEFT JOIN (nx_a a LEFT JOIN (SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0) x ON a.id = 1) ON c.id = a.id ORDER BY 1, 2`, "ordered"],
@@ -9955,6 +9954,32 @@ test("issue 1008, the sixth review of PR 1100: a one-row item's ON that reads an
       `SELECT a.id, (SELECT row_to_json(x)::text FROM nx_c c LEFT JOIN ${one} x ON a.label = 'one' CROSS JOIN nx_b AS a LIMIT 1) FROM nx_a a ORDER BY 1, 2`,
       `SELECT generate_series, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON generate_series = 1 CROSS JOIN generate_series(5, 5) LIMIT 1) FROM generate_series(1, 4) ORDER BY 1, 2`,
       `SELECT a.id, x::text FROM nx_a a LEFT JOIN ${one} x ON EXISTS (SELECT 1 FROM nx_c AS a WHERE label = 'one') CROSS JOIN (SELECT 2 AS label) z ORDER BY 1, 2`,
+    ]);
+  } finally { await c.end(); }
+});
+
+// THE SEVENTH REVIEW OF PR 1100: the walk over the ON read again did not reach a set operation's arms or a WITH query of
+// a subquery in it, so an outer column there went unseen (wrong rows), and a bare column of an unaliased subquery was left
+// bare beside a later item of its name (DuckDB's 42804). The owner's decision: an ON read again that holds any subquery,
+// or reads a column no FROM name owns, is refused by name
+test("issue 1008, the seventh review of PR 1100: a one-row item's ON that holds a subquery, or reads a column no FROM name owns, is refused", async () => {
+  const c = await client();
+  try {
+    const one = "(SELECT max(b.note) AS mv FROM nx_b b WHERE b.id < 0)";
+    const inner = (on: string, later: string): string => `SELECT a.id, (SELECT x::text FROM nx_c c LEFT JOIN ${one} x ON ${on} CROSS JOIN ${later} LIMIT 1) FROM nx_a a ORDER BY 1, 2`;
+    assert.deepEqual(await unlike(c, [
+      // (an ON of its own columns and no subquery is answered as before)
+      [`SELECT a.id, x::text FROM nx_a a LEFT JOIN ${one} x ON a.id = 1 CROSS JOIN nx_c c ORDER BY 1, 2`, "ordered"],
+    ]), []);
+    await refusedNullExtended(c, [
+      inner("EXISTS (SELECT 1 WHERE a.label = 'one' UNION ALL SELECT 1 WHERE false)", "nx_b AS a"),
+      inner("'one' IN (SELECT 'zz' UNION SELECT a.label)", "nx_b AS a"),
+      inner("EXISTS (WITH w AS (SELECT a.label AS tt) SELECT 1 FROM w WHERE tt = 'one')", "nx_b AS a"),
+      inner("NOT EXISTS (SELECT 1 WHERE a.label IS DISTINCT FROM 'one' INTERSECT SELECT 1)", "nx_b AS a"),
+      `SELECT a.id, x::text FROM nx_a a LEFT JOIN ${one} x ON EXISTS (SELECT 1 FROM nx_c AS a WHERE label = 'one' UNION ALL SELECT 1 WHERE false) CROSS JOIN (SELECT 2 AS label) z ORDER BY 1, 2`,
+      `SELECT a.id, x::text FROM nx_a a LEFT JOIN ${one} x ON (SELECT true) ORDER BY 1`,
+      `SELECT a.id, x::text FROM nx_a a LEFT JOIN ${one} x ON a.id IN (SELECT 1) ORDER BY 1`,
+      `SELECT k, x::text FROM (SELECT 1 AS k, 'one' AS t UNION ALL SELECT 2, 'two') LEFT JOIN ${one} x ON t = 'one' CROSS JOIN (SELECT 'zz' AS t) z ORDER BY 1, 2`,
     ]);
   } finally { await c.end(); }
 });

@@ -408,10 +408,11 @@ paths:
   item alone on a join's nullable side is never unmatched ON true, in any join. Where the join NULL-extends that side
   alone (a LEFT or RIGHT JOIN, or a FULL one a condition above makes so), it is told by that join's ON, evaluated again
   in the reader with each column named by its FROM item (`ownersNamed`), where the ON reads none of its columns and calls
-  nothing volatile; also under further outer joins the ON itself rules out. An ON that reads any column of a query
-  outside its own, however written, is refused (the owner's decision on the sixth review: named by its FROM name, it
-  may read an item the query's own FROM gives that name, `… CROSS JOIN m AS a`, or a function named as the outer item),
-  as is one reading a column of its own query that a subquery of the ON hides. Never in a FULL JOIN: there the item's own
+  nothing volatile; also under further outer joins the ON itself rules out. An ON that holds any subquery (EXISTS, IN or
+  = ANY / ALL of one, a scalar one) is refused (the owner's decision on the seventh review: a walk inside one missed a
+  set operation's arms and a WITH query), as is one reading a column of another query, however written (the sixth:
+  named by its FROM name, it may read an item the query's own FROM gives that name, `… CROSS JOIN m AS a`), and one
+  reading bare a column no FROM name owns (an unaliased subquery's). Never in a FULL JOIN: there the item's own
   row is kept unmatched beside the other side's NULLs, which the ON read again would call absent (the fourth review). A row nothing tells is refused, `null-extended-row`. A whole row's column names have
   one reader, Postgres's (`Typed.rowColumns`: a WITH query's column list, a name held twice renamed in each place by
   `itemTwins`). An item's renamed columns are its own query's (`QueryOutputs.twins`), never its name's across the
@@ -660,6 +661,15 @@ paths:
 - **A literal or a parameter of a held type is Postgres's text of it** (`pgEvalSync`, `readParameters`), so `'0800.2b01.0203'`
   equals the column. A money's text is the source's lc_monetary's, which no other Postgres writes, so its literal
   is refused (`literal: false`).
+- **A literal or a parameter of a held type is written as the SOURCE writes it** (`SourceForms`, src/duck/held-types.ts,
+  from the version the start reads; issue 1198). Why: Postgres 19 writes a `pg_lsn` as `0/016B3748` where the catalog's
+  18 writes `0/16B3748`, so `=` found no row and `<>` every row.
+- **A statement the catalog answers prints a short pg_lsn in 18's form, and reads its text in that form** (the
+  decided difference `source-text-form`): one of no table, as on main, and one of pg_catalog's tables. One of no
+  table that orders text under a collation other than C is the synced data's, as on main, and writes it as the source
+  does. Why the rest stay the catalog's: routed to the synced data, statements of no table had their other values answered
+  wrongly with no error, and a refusal of the ones that print a short pg_lsn turned away ones the catalog answers
+  right (the owner's decision on PR 1201). ("A source's text form of a type")
 - **An array parameter is read by Postgres's own array_in, never by the engine's cast of its text** (issue 983:
   node-pg binds `'{"1","3"}'`, which DuckDB's cast cannot read). `PARAM_ARRAYS` (src/duck/held-types.ts) is the one
   list: `readParameters` reads the value in the catalog into the JSON of its elements' texts, `param` binds it as a

@@ -12,16 +12,33 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   such as `WHERE d.v = 'x' OR d.v = 'y'`, `JOIN o ON o.id = d.a_id` or `WHERE EXISTS (…)`.
   - A subquery that gives one row is answered when it is joined `ON true`, in any join.
   - It is also answered in a LEFT or RIGHT JOIN on another condition, such as `ON a.id = 1`, when that condition meets
-    three rules. It reads none of the subquery's columns. It reads no column of a query outside the one it is in. It
-    calls no volatile function, such as `random()`.
+    four rules. It reads none of the subquery's columns. It holds no subquery, such as `EXISTS (…)` or `IN (SELECT …)`.
+    Every column it reads is a column of a named table or subquery in the same FROM, never one of a query around it.
+    It calls no volatile function, such as `random()`.
   - Any other one-row subquery is refused by name: in a FULL JOIN on a condition other than `true`, or on a condition
-    that breaks one of the three rules.
+    that breaks one of the four rules.
 - **The whole row of a subquery that names two columns alike now reads each column.** In
   `(SELECT v AS id, a_id, id FROM d) x`, `x::text` and `row_to_json(x)` read the first `id` twice. Now each column
   reads its own value, as in Postgres.
 - **Two subqueries with the same name in one query no longer break each other.** This covers a subquery that names
   two columns alike, or two in different case, such as `"T"` and `t`. Another subquery with its name, in a `UNION ALL`
   arm or an `EXISTS`, failed with 42703 or 42804. Now each reads its own columns.
+- **On a Postgres 19 source, a query that compared a `pg_lsn` column with a value gave wrong answers.** Postgres 19
+  writes a `pg_lsn` with 8 hex digits after the slash (`0/016B3748`, where 18 wrote `0/16B3748`). So `=` and `IN`
+  found no rows, and `<>` returned every row. A `pg_lsn` value written in such a query came back in 18's form. Now, in
+  a query that reads a synced table, a `pg_lsn` value or parameter is compared and printed as your database writes it,
+  whichever form you write it in. A Postgres 18 source answers as before. Some gaps remain:
+  - A `pg_lsn[]` parameter is still read as you send it.
+  - Most queries that read no synced table are answered as before, by Mason's own Postgres 18. That covers a query
+    of no table, unless it sorts or compares text under a collation other than C, and a query of `pg_catalog`'s
+    tables. On Postgres 19 such a query writes a `pg_lsn` with fewer than 8 digits after the slash in 18's form,
+    whether you write it, bind it as a parameter or compute it. `SELECT '0/1'::pg_lsn` gives `0/1`, where your
+    database gives `0/00000001`. Anything that reads that text differs too, such as `'0/1'::pg_lsn::text =
+    '0/00000001'`, `length(…)` or md5. Comparisons of `pg_lsn` values, and values with 8 digits after the slash, are
+    right. To get your database's form, select the value beside a synced table.
+  - If you upgrade your database from 18 to 19 in place, restart Mason afterwards. Rows synced before the upgrade
+    keep 18's form until they change, and no `mason sync` reads an unchanged row again. To sync every table again
+    from the start, run `mason destroy` and then `mason start`.
 - **A table synced with `sync: replication` lost the changes made to it while it was renamed on the database.** A row
   inserted, updated or deleted while the table had another name never reached the synced data, even after the table
   was renamed back and Mason restarted. All the while, `mason status` said the stream was current and `mason sync` said

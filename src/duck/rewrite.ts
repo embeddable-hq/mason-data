@@ -26,7 +26,7 @@
  * answered differently. The rewritten tree is printed with pgsql-deparser; the server parses the printed text again
  * and refuses the statement unless it reads back as exactly this tree (`sameTree`), so a printing gap can only refuse.
  */
-import { HELD, heldType, isHeldArray, PARAM_ARRAYS, ZONED_HELD } from "./held-types.ts";
+import { CATALOG_FORMS, HELD, heldType, isHeldArray, PARAM_ARRAYS, ZONED_HELD, type SourceForms } from "./held-types.ts";
 import { pgEvalSync } from "./pg-eval.ts";
 import type { GapId, PostgresRefuses } from "./gaps.ts";
 import type { PgAnalysis } from "./analyze.ts";
@@ -303,6 +303,9 @@ class Rewriter {
    * says which parameters would fold (`pathParams`), so the listener plans it again at the Execute with the values.
    */
   boundPaths: ReadonlyMap<number, string> = new Map();
+  /** how the source writes a held type's text where the catalog Postgres writes it otherwise (src/duck/held-types.ts
+   *  `SourceForms`, issue 1198): a literal of one is written as the source writes it */
+  forms: SourceForms = CATALOG_FORMS;
   /** the plain numerics whose copy holds each value's own scale (`scaleOf`) */
   scales: ScaleLookup | null = null;
   /** the primary keys of the tables a statement reads, where it holds a whole row an outer join may NULL-extend
@@ -1237,7 +1240,7 @@ class Rewriter {
       const quals = this.joinCondition(select, on.at);
       if (quals === null) return refuse("Mason cannot find its join's condition");
       const named = this.ownersNamed(this.clone(quals));
-      if (named === null) return refuse("its join's condition reads a column of an outer query, or one of this query a subquery of the condition hides");
+      if (named === null) return refuse("its join's condition holds a subquery, or reads a column of another query or one no FROM name owns");
       return caseWhen([[named, boolConst(true)]], null);
     }
     const inKey = (relid: number | undefined, attno: number | undefined): boolean => relid !== undefined && attno !== undefined && this.rowKeys.get(relid)?.has(attno) === true;
@@ -1279,51 +1282,39 @@ class Rewriter {
     return this.extended === null || typeof at !== "number" ? undefined : this.extended.get(at - this.base);
   }
   /**
-   * A JOIN CONDITION READ AGAIN OUTSIDE ITS JOIN (`rowPresence`), each column of its query named by the FROM item Postgres
-   * bound it to (`Typed.column`): in the SELECT list a bare name may meet another item's column of the same name, which
-   * the ON never saw (`… ON id IS NOT NULL CROSS JOIN f`: DuckDB's 42804). A column of this query inside a subquery of
-   * the condition is named so too. A name no item names (a merged column of a join) is left as it is written. The copy
-   * is changed in place. Null, so the row is refused by name, where the condition reads a column of a query outside this
-   * SELECT, however it is written (the owner's decision on the sixth review of PR 1100: named by its FROM name it may
-   * read an item this SELECT's own FROM gives that name, `… CROSS JOIN m AS a`, or a function named as the outer one), or
-   * a column of this query a subquery of the condition hides (its FROM gives the item's name to another, `EXISTS (SELECT
-   * 1 FROM f AS a WHERE g = 1)`), or one that is no column of a FROM item of this query
+   * A JOIN CONDITION READ AGAIN OUTSIDE ITS JOIN (`rowPresence`), each column named by the FROM item Postgres bound it to
+   * (`Typed.column`): in the SELECT list a bare name may meet another item's column of the same name, which the ON never
+   * saw (`… ON id IS NOT NULL CROSS JOIN f`: DuckDB's 42804). The copy is changed in place. Null, so the row is refused
+   * by name, where the condition:
+   * - holds a subquery of any kind (EXISTS, IN or = ANY / ALL of a subquery, a scalar subquery): the owner's decision on
+   *   the seventh review of PR 1100, so no walk inside one is needed (a set operation's arms and a WITH query hid an outer
+   *   column from it);
+   * - reads a column of another query, however it is written (the sixth review: named by its FROM name it may read an
+   *   item this SELECT's own FROM gives that name, `… CROSS JOIN m AS a`, or a function named as the outer one);
+   * - reads a column bare that no FROM name owns (an unaliased subquery's, a merged column of an unnamed join), which a
+   *   later item of that name would make another's (the seventh review), or anything a column of this query is not.
+   * The walk goes through every object of the condition, a node's or not.
    */
   private ownersNamed(n: AstNode): AstNode | null {
     let hidden = false;
-    const visit = (v: unknown, depth: number, shadow: ReadonlySet<string>): void => {
-      if (Array.isArray(v)) { for (const x of v) visit(x, depth, shadow); return; }
-      if (!isNode(v)) return;
-      const k = kindOf(v), b = bodyOf(v);
-      if (k === "SelectStmt") {
-        const names = new Set(shadow);
-        const from = (x: unknown): void => {
-          if (!isNode(x)) return;
-          const xb = bodyOf(x), name = xb.alias?.aliasname ?? (kindOf(x) === "RangeVar" ? xb.relname : undefined);
-          if (typeof name === "string") names.add(name.toLowerCase());
-          if (kindOf(x) === "JoinExpr") { from(xb.larg); from(xb.rarg); }
-        };
-        for (const x of (b.fromClause ?? []) as unknown[]) from(x);
-        for (const x of Object.values(b)) visit(x, depth + 1, names);
-        return;
-      }
-      if (k === "ColumnRef") {
-        const fields = (b.fields ?? []) as AstNode[];
+    const visit = (v: unknown): void => {
+      if (hidden || v === null || typeof v !== "object") return;
+      if (Array.isArray(v)) { for (const x of v) visit(x); return; }
+      const o = v as Body;
+      if ("SubLink" in o || "SelectStmt" in o) { hidden = true; return; }
+      if (isNode(v) && kindOf(v) === "ColumnRef") {
+        const b = bodyOf(v), fields = (b.fields ?? []) as AstNode[];
         const t = this.typed(v);
-        if (t?.node !== "VAR") { hidden = true; return; }
-        const up = (t.levelsUp ?? 0) - depth;
-        // (a column of a query outside this SELECT, written bare or by its item's name)
-        if (up > 0) { hidden = true; return; }
-        if (up < 0 || fields.length !== 1 || kindOf(fields[0]!) !== "String") return;
+        if (t?.node !== "VAR" || (t.levelsUp ?? 0) !== 0) { hidden = true; return; }
+        if (fields.length !== 1) return;
         const owner = t.column?.owner;
-        // (inside a subquery of the condition whose FROM gives the item's name to another, the bare name is no one's)
-        if (depth > 0 && (typeof owner !== "string" || shadow.has(owner.toLowerCase()))) { hidden = true; return; }
-        if (typeof owner === "string") b.fields = [S(owner), fields[0]];
+        if (kindOf(fields[0]!) !== "String" || typeof owner !== "string") { hidden = true; return; }
+        b.fields = [S(owner), fields[0]];
         return;
       }
-      for (const x of Object.values(b)) visit(x, depth, shadow);
+      for (const x of Object.values(o)) visit(x);
     };
-    visit(n, 0, new Set());
+    visit(n);
     return hidden ? null : n;
   }
 
@@ -7126,10 +7117,13 @@ class Rewriter {
       // a value of a type the copy holds as its text: the text Postgres writes it as, under the session's zone (a
       // timetz with no zone of its own is at the Parse's offset, as Postgres folds it)
       if (t !== null && (t.type === TIMETZ || heldType(t.type) !== undefined) && t.type !== 26) {
-        const type = t.type === TIMETZ ? "timetz" : HELD_TYPE_NAMES.get(t.type);
+        // (an array of a type whose text the source writes otherwise: its elements as the source writes them, issue 1198)
+        const element = this.forms.differs.has(t.type) && !HELD_TYPE_NAMES.has(t.type) ? Object.entries(HELD).find(([, h]) => h.array === t.type)?.[0] : undefined;
+        const type = t.type === TIMETZ ? "timetz" : HELD_TYPE_NAMES.get(t.type) ?? (element === undefined ? undefined : `${element}[]`);
         if (type !== undefined) {
           const written = pgEvalSync(`SELECT $1::${type}::text`, [String(b.sval.sval ?? "")], this.timeZone, this.dateStyle)[0]?.[0];
-          if (written != null) return t.type === TIMETZ ? cast(strConst(written), ["timetz"]) : strConst(written);
+          // (as the source writes it, where its form is not the catalog's: a pg_lsn on Postgres 19, issue 1198)
+          if (written != null) return t.type === TIMETZ ? cast(strConst(written), ["timetz"]) : strConst(this.forms.written(t.type, written));
         }
       }
       // an inet literal as Postgres canonicalises it (`'10.3.6.45'` is `10.3.6.45/32`, as the copy stores the column)
@@ -9013,6 +9007,8 @@ export interface RewriteOptions {
   keyCounts?: ReadonlySet<number>;
   /** the values an Execute bound to the parameters read as a json path, by number (`Rewriter.boundPaths`) */
   boundPaths?: ReadonlyMap<number, string>;
+  /** how the source writes a held type's text (`Rewriter.forms`) */
+  forms?: SourceForms;
   /** the plain numerics whose copy holds each value's own scale (src/duck/scale-column.ts, src/duck/plan.ts `scaleLookup`) */
   scales?: ScaleLookup | null;
   /** the primary keys of the tables a statement reads, where it holds a whole row an outer join may NULL-extend
@@ -9058,11 +9054,12 @@ export interface ScaleLookup {
 }
 
 export function rewrite({ stmt, base, analysis, collations, userTypes = new Map(), citextHeld = new Set(), typeNames = new Map(), rowTypes = new Map(), timeZone = "UTC", dateStyle = "ISO, MDY", enums = { labels: new Map(), arrays: new Map() }, kept = null,
-  wireBound = false, keyCounts = new Set(), boundPaths = new Map(), scales = null, buckets = null, numbered = null, own: prefix = ownPrefix([stmt, analysis.tree]), rows = null, rowKeys = new Map(), extended = null }: RewriteOptions):
+  wireBound = false, keyCounts = new Set(), boundPaths = new Map(), scales = null, buckets = null, numbered = null, own: prefix = ownPrefix([stmt, analysis.tree]), rows = null, forms = CATALOG_FORMS, rowKeys = new Map(), extended = null }: RewriteOptions):
   { tree: AstNode; withTies: boolean; exact: ExactColumn[]; clock: { parse?: number; exec?: number }; jsonReads: JsonRead[]; unboundedLateral: boolean; pathParams: number[]; wholeNumericArrays: number[];
     numbers: NumberedRead[] } {
   const r = new Rewriter(analysis, base, collations, userTypes, rowTypes, timeZone, dateStyle, enums, kept, keyCounts, citextHeld, typeNames);
   r.boundPaths = boundPaths;
+  r.forms = forms;
   r.scales = scales;
   r.buckets = buckets;
   r.numbered = numbered;
