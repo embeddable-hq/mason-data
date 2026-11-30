@@ -15,7 +15,7 @@
 #                           unit (1-4): every tests/**/*.test.ts file in exactly one shard (`scripts/ci-shards.ts verify`)
 #                           (a docs-only run: docs, the unit tests that read a doc, in place of both)
 #   image                   the image builds and answers (a docs-only run builds none, and says so)
-#   integration (rest)      rest shard (1-3): every integration file but the oracle, in exactly one shard
+#   integration (rest)      rest shard (1-4): every integration file but the oracle, in exactly one shard
 #   integration (oracle)    oracle leg (1-3): each the copy, the rounds of changes and its share of the statements; the
 #                           check holds the legs to the whole (`scripts/oracle-legs.ts`)
 #
@@ -473,12 +473,12 @@ jobs:
       fail-fast: false
       matrix:
         kind: [rest]
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     services: *postgres-service
     env: *postgres-env
     steps: *integration-steps
 
-  # REQUIRED. Fails unless both shards succeeded, and every file ran in exactly one (on a docs-only run: unless both
+  # REQUIRED. Fails unless every rest shard succeeded, and every file ran in exactly one (on a docs-only run: unless all
   # were skipped).
   integration-rest:
     name: integration (rest)
