@@ -87,7 +87,7 @@ import { hiddenColumns } from "./hidden-columns.ts";
 import { addCounts, countsText, duckValue, fold, foldInto, noChanges, noCounts, ReplicationStream, type ChangeCounts, type StreamedTable, type TableChanges } from "./stream.ts";
 import { didYouMean } from "../lib/did-you-mean.ts";
 import { numericWiderThan } from "../lib/pg-numeric.ts";
-import { columnListText, gapLine, joinRecheckMs, joinWaitOver, joinWaitsOf, joinedSql, namedPublicationVerdict, openNowOf, openSql, readNamedPublication, type JoinWait } from "./publication.ts";
+import { columnListText, gapLine, namedPublicationVerdict, openNowOf, openSql, readNamedPublication, writersOf, writersOver, writersRecheckMs, writersSql, type WriterWait } from "./publication.ts";
 import { isFailure, type SyncEventInput } from "./events.ts";
 import { originHere } from "../lib/failure-facts.ts";
 import { abandonBuild, beginBuild, coverNothing, dropLookup, fillBuilt, keySpread, LOOKUP_MIN_ROW_GROUPS, LOOKUP_REMEASURE_MS, LOOKUP_TAIL_SHARE, lookupKeyType, lookupTail, lowerCovered, openLookups, spreadWanted, swapBuilt, targetOf } from "./key-lookup.ts";
@@ -464,7 +464,7 @@ export type KeptCurrent =
   | ({ by: "poll"; sync: PolledSync; syncedAt: string | null; nextAt: string | null; pending?: string } & Partial<KeptPromise>)
   | ({ by: "recopy"; copiedAt: string | null; syncedAt?: string | null; pending?: string } & Partial<KeptPromise>)
   | ({ by: "replication"; slot: string; state: StreamTableStatus["state"]; why: string | null; position: string; lastCommit: string | null;
-    notRunning: string | null; syncedAt: string | null } & Partial<KeptPromise>)
+    notRunning: string | null; syncedAt: string | null; waits?: string } & Partial<KeptPromise>)
   | { by: "generated"; text: string };
 
 /**
@@ -525,10 +525,11 @@ export interface StreamTableStatus {
   state: "streamed" | "catching-up" | "compacting" | "waiting" | "left-out";
   /** why it is not streamed, in the reader's words; null when it is */
   why: string | null;
-  /** catching up: queued for its poll, polling, or applying what the stream held meanwhile; from: the watermark's time
+  /** catching up: queued for its poll, waiting for the transactions that write it to end (`waits` says so in the
+   *  reader's words; issue 1212), polling, or applying what the stream held meanwhile; from: the watermark's time
    *  (the poll reads every row changed since); startedAt: when its poll started; held: the changes the stream holds of it;
    *  retryAt: when it is tried again after a failure (`backOff`), null when it is not waiting out one */
-  catchUp?: { phase: "queued" | "polling" | "applying"; from: string | null; startedAt: string | null; held: number; retryAt: string | null };
+  catchUp?: { phase: "queued" | "waits" | "polling" | "applying"; waits?: string; from: string | null; startedAt: string | null; held: number; retryAt: string | null };
   /** compacting: the changes the stream kept aside since its compaction began, applied when it ends (issue 904) */
   compacting?: { held: number };
   /** the changes the stream applied to it this run, as the database made them */
@@ -1036,7 +1037,9 @@ interface IntoSide { table: string; watermark: string; done?: { snapshot: string
  *  watermark and `polled_at`), the table's rows then and the rows that poll changed, how long it took, whether the
  *  stream held the table's changes from before it (`holding`, replication), and the table's catch-up mark as it began:
  *  a mark set since (a slot made meanwhile) is not this catch-up's to end (`swapCaughtUp`) */
-interface SideCaught { snapshot: string; at: string; rows: number; changed: number; ms: number; holding: boolean; mark: { why: string } | undefined }
+/** `covered`: no transaction that wrote the table was open when its poll began (issue 1212, `writersOpenNow`), so the poll
+ *  holds everything the stream does not carry: else the table stays behind at its swap, and `catchUp` waits for them */
+interface SideCaught { snapshot: string; at: string; rows: number; changed: number; ms: number; holding: boolean; mark: { why: string } | undefined; covered: boolean }
 
 /** WHY A WHOLE SYNC'S TABLE IS MARKED BEHIND at its swap (`_mason.catch_up`): ended in the swap's own writer's turn once
  *  the changes the stream held are applied, or by its catch-up when a slot was made meanwhile (`catchUpSide`) */
@@ -1345,20 +1348,13 @@ export class Sync {
   /** a slot is being made (`prepareReplication`, from its marks' commit until it exists and its tables are marked anew):
    *  no catch-up ends a mark meanwhile (`catchUp`) */
   private makingSlot = false;
-  /** A REPLICATED TABLE THAT JOINED THE PUBLICATION WHILE A TRANSACTION THAT WROTE IT WAS OPEN (issue 1212; `readJoins`,
-   *  src/duck/publication.ts `JoinWait`): Postgres publishes none of that transaction's changes from before the join, so
-   *  no catch-up covers the table until every such transaction has ended (`joinPending`). A wait over is deleted, so one
-   *  present after a catch-up's check was read since (a new join): that catch-up ends no mark */
-  private readonly joinWaits = new Map<string, JoinWait>();
-  /** a table that joined whose transactions are not read yet (that read failed, or is next): waited for as a wait is,
-   *  read at the next check by its name now (fail closed: the publication carries it from now, so no later pass sees
-   *  it join) */
-  private readonly joinsUnread = new Map<string, AddedTable>();
-  /** the run's first replication check read every replicated table not yet in the stream as joining (`readJoins`): a run
-   *  before may have joined it while a transaction was open, and nothing of that run says so */
-  private joinsReadAtStart = false;
-  /** the words of the last read or check of the joins that failed (`settleJoins`): said once */
-  private joinCheckFailed: string | null = null;
+  /** A REPLICATED TABLE'S CATCH-UP THAT WAITS FOR THE TRANSACTIONS THAT WRITE IT (issue 1212; `writersOverNow`): read once
+   *  for its mark, when its catch-up first begins, and checked at each pass (`checkWriters`) until all have ended
+   *  (`over`). Postgres publishes none of a transaction's changes from before its table joined the publication, so no
+   *  poll taken while one is open covers the table. Kept for its mark alone: a new mark reads them anew */
+  private readonly writerWaits = new Map<string, { mark: { why: string }; wait: WriterWait; over: boolean }>();
+  /** the words of the last check of the writers that failed (`settleWriters`): said once */
+  private writerCheckFailed: string | null = null;
   /** THE TABLES COPIED BUT NOT YET CAUGHT UP (`_mason.catch_up`, so a run that stops first catches them up at its next
    *  start), and why: left out of the polls and the stream until one poll from their watermark (`catchUp`). Each mark is
    *  an object of its own, so a catch-up clears only the mark it caught up (a slot made again meanwhile marks anew) */
@@ -2661,7 +2657,8 @@ export class Sync {
     const promise = keptPromise({ mode: "replication", intervalSeconds: 0, lastPollMs: null, lastPassMs: this.lastPassMs, pending: part.state === "streamed" ? null : part.why,
       notRunning, passFailed: false, dueMs: null, now });
     return { by: "replication", slot: this.replication?.slot ?? "", state: part.state, why: part.why, position: formatLsn(s?.position() ?? this.appliedLsn),
-      lastCommit: this.lastBatch === null ? null : new Date(this.lastBatch.committedAt).toISOString(), notRunning, syncedAt, ...promise };
+      lastCommit: this.lastBatch === null ? null : new Date(this.lastBatch.committedAt).toISOString(), notRunning, syncedAt,
+      ...(part.catchUp?.waits !== undefined ? { waits: part.catchUp.waits } : {}), ...promise };
   }
 
   /** a replicated table's copy is current as of its last copy or poll, or — `streamed` — the last moment the stream had
@@ -2702,8 +2699,10 @@ export class Sync {
       const c = this.catchingUp?.source === t.source ? this.catchingUp : null;
       const held = this.held.get(t.source)?.counts;
       const at = this.retries.get(t.source)?.at ?? 0;
-      return { state: "catching-up", why: `caught up by one poll ${b.why}${at > now ? ` — its last catch-up failed, tried again after ${clock(at)} UTC` : ""}`,
-        catchUp: { phase: c?.phase ?? "queued", from: this.polledAt.get(t.source) ?? null, startedAt: c ? iso(c.startedAt) : null, held: held ? held.inserts + held.updates + held.deletes + held.truncates : 0,
+      // WAITING FOR THE TRANSACTIONS THAT WRITE IT (issue 1212): said as what it waits for, never as its turn
+      const waits = c === null && this.writersPending(t) ? this.writersWords(this.writerWaits.get(t.source)!.wait) : null;
+      return { state: "catching-up", why: waits ?? `caught up by one poll ${b.why}${at > now ? ` — its last catch-up failed, tried again after ${clock(at)} UTC` : ""}`,
+        catchUp: { phase: c?.phase ?? (waits !== null ? "waits" : "queued"), ...(waits !== null ? { waits } : {}), from: this.polledAt.get(t.source) ?? null, startedAt: c ? iso(c.startedAt) : null, held: held ? held.inserts + held.updates + held.deletes + held.truncates : 0,
           retryAt: c === null && at > now ? iso(at) : null } };
     }
     // its changes kept aside while it is compacted: not current past the moment they began to be (issue 904)
@@ -2790,15 +2789,14 @@ export class Sync {
     const now = Date.now();
     const ats = [...this.tables.keys()].map((s) => this.retries.get(s)?.at ?? 0).filter((at) => at > now);
     if (ats.length) this.wakeAt(Math.min(...ats));
-    this.wakeForJoins();
+    this.wakeForWriters();
   }
 
-  /** THE PASS THAT CHECKS THE JOINS STILL WAITED FOR AGAIN (issue 1212; `checkJoins` sets each one's `checkAt`, an unread
-   *  one is read in 2 s): in replication mode nothing else runs one. Never sooner than a second from now, so a pass that
-   *  could not check them does not run again at once */
-  private wakeForJoins(): void {
-    const ats = [...this.joinWaits.values()].map((w) => w.checkAt);
-    if (this.joinsUnread.size) ats.push(Date.now() + 2_000);
+  /** THE PASS THAT CHECKS THE WRITERS STILL WAITED FOR AGAIN (issue 1212; `checkWriters` sets each one's `checkAt`): in
+   *  replication mode nothing else runs one. Never sooner than a second from now, so a pass that could not check them
+   *  does not run again at once */
+  private wakeForWriters(): void {
+    const ats = [...this.tables.values()].filter((t) => this.writersPending(t)).map((t) => this.writerWaits.get(t.source)!.wait.checkAt);
     if (ats.length) this.wakeAt(Math.max(Date.now() + 1_000, Math.min(...ats)));
   }
 
@@ -2809,9 +2807,9 @@ export class Sync {
     // a table waiting out a failure's back-off is `wakeAt`'s, never a pass every interval (each one reads the source)
     const backingOff = (s: string): boolean => (this.retries.get(s)?.at ?? 0) > Date.now();
     // a table held for its columns waits for its file, never for the interval (`placeColumns`)
-    // a catch-up that waits for the transactions open when its table joined the publication is `wakeForJoins`'
+    // a catch-up that waits for the transactions that write its table is `wakeForWriters`'
     return [...this.tables.values()].some((t) => !busy(t.source) && !backingOff(t.source) && !this.unpublished.has(t.source) && !this.unplaced.has(t.source) &&
-      (this.needsCopy(t) || (this.behind.has(t.source) && !this.joinPending(t))));
+      (this.needsCopy(t) || (this.behind.has(t.source) && !this.writersPending(t))));
   }
 
   /**
@@ -3538,14 +3536,10 @@ export class Sync {
         const p = places.get(t.source);
         if (nameGone(t.oid, p?.shape)) gone.set(t.source, p?.place ?? null);
       }
-      // each by its name now, and the entry it is (`joined`, below)
-      const entryOf = new Map<AddedTable, string>();
       const named = tables.flatMap((t): AddedTable[] => {
-        const at = gone.has(t.source) ? gone.get(t.source)! : { schema: t.schema, table: t.table };
-        if (at === null) return [];
-        const n = gone.has(t.source) ? { ...t, schema: at.schema, table: at.table, source: `${at.schema}.${at.table}` } : t;
-        entryOf.set(n, t.source);
-        return [n];
+        if (!gone.has(t.source)) return [t];
+        const at = gone.get(t.source)!;
+        return at === null ? [] : [{ ...t, schema: at.schema, table: at.table, source: `${at.schema}.${at.table}` }];
       });
       const identities = new Map((await pg.query(`SELECT n.nspname || '.' || c.relname, c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ` +
         `WHERE n.nspname || '.' || c.relname IN (${tables.map((t) => pgLiteral(t.source)).join(", ")})`)).rows.map((x) => [x[0]!, x[1]!] as const));
@@ -3557,30 +3551,8 @@ export class Sync {
           `would make the app's own UPDATEs and DELETEs fail, so Mason does not replicate ${nothing.length === 1 ? "it" : "them"}. Give ${nothing.length === 1 ? "its entry" : "their entries"} ` +
           `sync: poll <interval> (poll 5m) in the sources file, or ALTER TABLE … REPLICA IDENTITY DEFAULT on the database`);
       }
-      // THE TABLES THAT JOIN THE PUBLICATION NOW (issue 1212): added to Mason's own (a table added, switched to
-      // replication, or made again under its name), or carried again by a named one that did not carry it. Postgres
-      // publishes none of an open transaction's changes from before the join, so each is caught up only once every
-      // transaction that wrote it before has ended (`readJoins`, `joinPending`)
-      const joined: Array<{ source: string; name: AddedTable }> = [];
-      if (r.owned) {
-        if (named.length) for (const n of await this.ensurePublication(pg, named)) joined.push({ source: entryOf.get(n) ?? n.source, name: n });
-      } else {
-        const gaps = new Set(this.unpublished.keys());
-        const verified = tables.filter((t) => !gone.has(t.source));
-        await this.verifyPublication(pg, verified);
-        for (const t of verified) if (gaps.has(t.source) && !this.unpublished.has(t.source)) joined.push({ source: t.source, name: t });
-      }
-      // A RUN'S FIRST CHECK: every replicated table not in the stream yet (to be synced whole, or caught up) is read as
-      // joining too — a run before this one may have joined it while a transaction was open, and nothing of it is kept
-      if (!this.joinsReadAtStart) {
-        for (const n of named) {
-          const source = entryOf.get(n) ?? n.source, t = this.tables.get(source);
-          if (t !== undefined && !gone.has(source) && !this.unpublished.has(source) && (this.needsCopy(t) || this.behind.has(source)) && !joined.some((j) => j.source === source)) joined.push({ source, name: n });
-        }
-      }
-      for (const j of joined) { this.joinWaits.delete(j.source); this.joinsUnread.set(j.source, j.name); }
-      this.joinsReadAtStart = true;
-      await this.settleJoins(pg, "read");
+      if (r.owned) { if (named.length) await this.ensurePublication(pg, named); }
+      else await this.verifyPublication(pg, tables.filter((t) => !gone.has(t.source)));
       const slot = await readSlot(pg, r.slot);
       if (slot.exists && slot.walStatus === "lost") {
         this.log(`replication slot ${r.slot} was invalidated by the database (wal_status lost: it held more WAL than max_slot_wal_keep_size), so changes are missing from it: made again, and the synced tables caught up by one poll`);
@@ -3645,8 +3617,8 @@ export class Sync {
           this.refreshStreamed();
         });
       }
-      // the joins still waited for, checked (after a slot's creation, which itself waits for every open transaction)
-      await this.settleJoins(pg, "checked");
+      // the transactions the catch-ups wait for, checked (after a slot's creation, which itself waits for every one)
+      await this.settleWriters(pg);
     } finally { pg.close(); }
     await this.onWriter(() => this.settlePrepared(tables));
   }
@@ -3718,10 +3690,9 @@ export class Sync {
    * does not hold (an `exclude:`, a `columns:` entry) are dropped as they arrive (`projectTuple`, src/duck/stream.ts),
    * never stored, logged or served. A publication an earlier Mason made with column lists is re-pointed to whole tables
    * at the next pass, once. docs/DESIGN.md "Mason's own publication names each table whole" (2026-11-14) has why, and
-   * what was weighed: do not bring a column list back without the owner's decision. Answers the tables it did not
-   * carry before, which join it now (`readJoins`, issue 1212).
+   * what was weighed: do not bring a column list back without the owner's decision.
    */
-  private async ensurePublication(pg: PgConnection, tables: readonly AddedTable[]): Promise<AddedTable[]> {
+  private async ensurePublication(pg: PgConnection, tables: readonly AddedTable[]): Promise<void> {
     const name = this.replication!.publication;
     const lists = Number((await pg.query("SHOW server_version_num")).rows[0]?.[0] ?? 0) >= 150000;
     const flags = (await pg.query(`SELECT pubinsert AND pubupdate AND pubdelete AND pubtruncate, puballtables FROM pg_publication WHERE pubname = ${pgLiteral(name)}`)).rows[0];
@@ -3732,9 +3703,7 @@ export class Sync {
       : `SELECT schemaname || '.' || tablename, 'f' FROM pg_publication_tables WHERE pubname = ${pgLiteral(name)}`)).rows.map((x) => [x[0]!, x[1] === "t"] as const));
     const listed = [...now].filter(([, l]) => l).map(([t]) => t).sort();
     const same = flags !== undefined && flags[0] === "t" && flags[1] === "f" && now.size === tables.length && listed.length === 0 && tables.every((t) => now.has(t.source));
-    if (same) return [];
-    // the tables it did not carry before: they join it now (`readJoins`)
-    const joined = tables.filter((t) => !now.has(t.source));
+    if (same) return;
     const list = tables.map((t) => `${pgIdent(t.schema)}.${pgIdent(t.table)}`).join(", ");
     if (flags === undefined) {
       await pg.query(`CREATE PUBLICATION ${pgIdent(name)} FOR TABLE ${list} WITH (publish = 'insert, update, delete, truncate')`);
@@ -3757,98 +3726,122 @@ export class Sync {
         `JOIN pg_namespace n ON n.oid = c.relnamespace WHERE p.pubname = ${pgLiteral(name)} AND r.prattrs IS NOT NULL ORDER BY 1`)).rows.map((x) => x[0]!);
       if (still.length) throw new Error(`publication ${name} still lists columns of ${still.join(", ")} after it was set to whole tables (Mason bug: report it, with mason logs)`);
     }
-    return joined;
   }
 
   /**
-   * THE TRANSACTIONS THAT WROTE EACH TABLE JUST JOINED, READ ONCE (issue 1212; src/duck/publication.ts `joinedSql`): one
-   * read of `pg_locks` and the snapshot for every table in `joinsUnread`, by its name now, each then a wait of its own
-   * (`joinWaits`). Read right after the join, so a transaction that wrote a table before it and is still open holds its
-   * write lock here. A read that fails leaves them unread, waited for all the same, and read at the next check.
+   * THE TRANSACTIONS THAT WRITE A TABLE, READ NOW ON A CONNECTION OF ITS OWN (issue 1212; src/duck/publication.ts
+   * `writersSql`): read after the publication carries the table, however it came to (Mason's own set to carry it, a named
+   * one its owner changed, a run before this one), so every transaction that wrote it before it joined and is still
+   * open is among them. One more check at once (`openSql`) only on a standby: there `pg_locks` names none of them
    */
-  private async readJoins(pg: PgConnection): Promise<void> {
-    for (const [source] of this.joinsUnread) { const t = this.tables.get(source); if (t === undefined || !this.replicated(t)) this.joinsUnread.delete(source); }
-    if (this.joinsUnread.size === 0) return;
-    const unread = [...this.joinsUnread];
-    const sqlName = (t: AddedTable): string => `${pgIdent(t.schema)}.${pgIdent(t.table)}`;
-    const text = (await pg.query(joinedSql(unread.map(([, t]) => sqlName(t))))).rows[0]?.[0];
-    if (typeof text !== "string") throw new Error("the read of the tables that joined the publication answered no value");
-    const waits = joinWaitsOf(text, Date.now());
-    for (const [source, t] of unread) {
-      const w = waits.get(sqlName(t));
-      if (w === undefined) throw new Error(`the read of the tables that joined the publication did not answer for ${source} (Mason bug: report it, with mason logs)`);
-      // read again meanwhile (a later join): that read is the one waited for
-      if (this.joinsUnread.get(source) !== t) continue;
-      this.joinsUnread.delete(source);
-      this.joinWaits.set(source, w);
+  private async readWriters(pg: PgConnection, t: AddedTable): Promise<{ wait: WriterWait; over: boolean }> {
+    const text = (await pg.query(writersSql(`${pgIdent(t.schema)}.${pgIdent(t.table)}`))).rows[0]?.[0];
+    if (typeof text !== "string") throw new Error("the read of the transactions that write the table answered no value");
+    const wait = writersOf(text, Date.now());
+    // on a primary the ids just read are open: none, and it is over; some, and it is checked again at its time
+    if (!wait.standby) {
+      wait.checkAt = wait.since + writersRecheckMs(wait, wait.since);
+      return { wait, over: wait.xids.length === 0 };
     }
+    return { wait, over: await this.writersOverOn(pg, wait) };
+  }
+
+  /** one check of a wait for writers (`openSql`): whether all have ended; when not, its next check is timed */
+  private async writersOverOn(pg: PgConnection, wait: WriterWait): Promise<boolean> {
+    const text = (await pg.query(openSql(wait.xids))).rows[0]?.[0];
+    if (typeof text !== "string") throw new Error("the check of the transactions that write the table answered no value");
+    if (writersOver(wait, openNowOf(text))) return true;
+    const at = Date.now();
+    wait.checkAt = at + writersRecheckMs(wait, at);
+    return false;
   }
 
   /**
-   * THE JOINS STILL WAITED FOR, CHECKED (issue 1212; `openSql`): the unread ones read first, then ONE read of which of
-   * their transactions still hold their id's lock, and the snapshot. A wait that is over is deleted; one that is not is
-   * checked again at its `checkAt` (`joinRecheckMs`: a pass, kicked by `wakeAt`), and said once in the log. Nothing is
-   * locked or waited on on the database. A table no longer replicated waits for nothing: the polls read every row
-   * written since their watermark, whenever it committed.
+   * MAY A CATCH-UP OF A REPLICATED TABLE POLL NOW (`catchUp`): only once every transaction that wrote the table when its
+   * mark's catch-up first began has ended. Read once a mark (`writerWaits`), so a busy table's later writers never hold
+   * it back; checked again here, and at each pass (`checkWriters`). Said once in the log while it waits
    */
-  private async checkJoins(pg: PgConnection): Promise<void> {
-    for (const [source] of this.joinWaits) { const t = this.tables.get(source); if (t === undefined || !this.replicated(t)) this.joinWaits.delete(source); }
-    await this.readJoins(pg);
-    if (this.joinWaits.size === 0) return;
-    const waits = [...this.joinWaits];
-    const text = (await pg.query(openSql([...new Set(waits.flatMap(([, w]) => w.xids))]))).rows[0]?.[0];
-    if (typeof text !== "string") throw new Error("the check of the transactions open when tables joined the publication answered no value");
+  private async writersOverNow(t: AddedTable, mark: { why: string }): Promise<boolean> {
+    const known = this.writerWaits.get(t.source);
+    if (known !== undefined && known.mark === mark && known.over) return true;
+    const pg = await PgConnection.connect(this.pgOptions());
+    let w: { mark: { why: string }; wait: WriterWait; over: boolean };
+    try {
+      if (known !== undefined && known.mark === mark) w = { ...known, over: await this.writersOverOn(pg, known.wait) };
+      else w = { mark, ...(await this.readWriters(pg, t)) };
+    } finally { pg.close(); }
+    this.writerWaits.set(t.source, w);
+    if (!w.over && !w.wait.said) {
+      w.wait.said = true;
+      this.log(`${t.source}: ${this.writersWords(w.wait)}`);
+    }
+    return w.over;
+  }
+
+  /**
+   * THE WRITERS THE CATCH-UPS WAIT FOR, CHECKED AT A PASS (issue 1212): one `openSql` read of their ids, on the pass's
+   * connection. A wait that is over lets its catch-up be queued (`work`); one whose table is no longer behind on its mark,
+   * or no longer replicated, is dropped (a poll reads every row written since its watermark, whenever it committed).
+   */
+  private async checkWriters(pg: PgConnection): Promise<void> {
+    for (const [source, w] of this.writerWaits) {
+      const t = this.tables.get(source);
+      if (t === undefined || !this.replicated(t) || this.behind.get(source) !== w.mark) this.writerWaits.delete(source);
+    }
+    const pending = [...this.writerWaits].filter(([, w]) => !w.over);
+    if (pending.length === 0) return;
+    const text = (await pg.query(openSql([...new Set(pending.flatMap(([, w]) => w.wait.xids))]))).rows[0]?.[0];
+    if (typeof text !== "string") throw new Error("the check of the transactions that write the tables answered no value");
     const now = openNowOf(text);
     const at = Date.now();
-    for (const [source, w] of waits) {
-      if (this.joinWaits.get(source) !== w) continue;
-      if (joinWaitOver(w, now)) {
-        this.joinWaits.delete(source);
-        if (w.said) this.log(`${source}: the transactions that wrote it before it was added to the publication have ended: it is caught up by one poll`);
-        continue;
-      }
-      w.checkAt = at + joinRecheckMs(w, at);
-      if (!w.said) {
-        w.said = true;
-        this.log(`${source}: ${this.joinWaitWords(w)}`);
-      }
+    for (const [source, w] of pending) {
+      if (this.writerWaits.get(source) !== w) continue;
+      if (writersOver(w.wait, now)) {
+        w.over = true;
+        this.log(`${source}: the transactions that wrote it when its catch-up began have ended: it is caught up by one poll`);
+      } else w.wait.checkAt = at + writersRecheckMs(w.wait, at);
     }
   }
 
-  /** a pass's read or check of the joins (`prepareReplication`): one that fails leaves them waited for (fail closed),
-   *  said once in its words, and never fails the pass, which starts the stream for every other table */
-  private async settleJoins(pg: PgConnection, what: "read" | "checked"): Promise<void> {
-    try { await (what === "read" ? this.readJoins(pg) : this.checkJoins(pg)); this.joinCheckFailed = null; }
+  /** a pass's check of the writers (`prepareReplication`): one that fails leaves them waited for (fail closed), said
+   *  once in its words, and never fails the pass, which starts the stream for every other table */
+  private async settleWriters(pg: PgConnection): Promise<void> {
+    try { await this.checkWriters(pg); this.writerCheckFailed = null; }
     catch (e) {
       const m = messageOf(e);
-      const waiting = [...this.joinsUnread.keys(), ...this.joinWaits.keys()];
-      if (this.joinCheckFailed !== m) this.log(`replication: the transactions open when ${waiting.join(", ") || "tables"} joined the publication could not be ${what} ` +
-        `(${waiting.length === 1 ? "it stays" : "they stay"} behind until they are, tried again at the next pass): ${this.errorText(e)}`);
-      this.joinCheckFailed = m;
+      const waiting = [...this.writerWaits].filter(([, w]) => !w.over).map(([s]) => s);
+      if (this.writerCheckFailed !== m) this.log(`replication: the transactions that write ${waiting.join(", ") || "the tables"} could not be checked ` +
+        `(${waiting.length === 1 ? "it stays" : "they stay"} behind until they are, checked again at the next pass): ${this.errorText(e)}`);
+      this.writerCheckFailed = m;
     }
   }
 
-  /** a table whose catch-up waits for the transactions open when it joined the publication (`joinWaits`, `joinsUnread`) */
-  private joinPending(t: AddedTable): boolean {
-    return this.replicated(t) && (this.joinWaits.has(t.source) || this.joinsUnread.has(t.source));
+  /** a replicated table whose catch-up waits for the transactions that write it (`writerWaits`, on its mark now) */
+  private writersPending(t: AddedTable): boolean {
+    const w = this.writerWaits.get(t.source);
+    return w !== undefined && !w.over && this.replicated(t) && this.behind.get(t.source) === w.mark;
   }
 
-  /** what a join's wait is, in the reader's words: on its line (`notStreamedReason`) and once in the log */
-  private joinWaitWords(w: JoinWait | undefined): string {
-    const n = w === undefined ? 0 : w.xids.length;
-    const which = n === 0 ? "transactions that write it may have been open on the database" : n === 1 ? "a transaction that writes it was open on the database" : `${n} transactions that write it were open on the database`;
-    const one = n === 1;
-    return `it was added to the publication while ${which}, and Postgres does not publish what ${one ? "that transaction" : "they"} wrote before: ` +
-      `it is caught up by one poll once ${one ? "it ends" : "they end"}` + " (checked again within 30 s)";
+  /** what a wait for writers is, in the reader's words: on its line (`streamTable`) and once in the log */
+  private writersWords(w: WriterWait): string {
+    const n = w.xids.length, one = n === 1;
+    const which = n === 0 ? "transactions that write it may be open on the database (it is a standby)" : one ? "a transaction that writes it is open on the database" : `${n} transactions that write it are open on the database`;
+    return `${which}, and Postgres never publishes what a transaction wrote before its table was added to the publication: ` +
+      `it is caught up by one poll once ${one ? "it ends" : "they end"} (checked again within 30 s)`;
   }
 
-  /** the joins still waited for, checked now on a connection of their own (`catchUp`, `catchUpSide`): whether the table
-   *  waits for none. Only when it waits for one: no connection otherwise */
-  private async joinOverNow(t: AddedTable): Promise<boolean> {
-    if (!this.joinPending(t)) return true;
-    const pg = await PgConnection.connect(this.pgOptions());
-    try { await this.checkJoins(pg); } finally { pg.close(); }
-    return !this.joinPending(t);
+  /**
+   * WHETHER A WHOLE SYNC'S CATCH-UP POLL, ABOUT TO BEGIN, WILL COVER ITS TABLE (`catchUpSide`): no transaction that writes
+   * it is open now. A read that fails cannot tell: not covered (fail closed), said
+   */
+  private async writersOpenNow(t: AddedTable): Promise<boolean> {
+    try {
+      const pg = await PgConnection.connect(this.pgOptions());
+      try { return !(await this.readWriters(pg, t)).over; } finally { pg.close(); }
+    } catch (e) {
+      this.log(`${t.source}: the transactions that write it could not be read (it stays behind, and its catch-up reads them again): ${this.errorText(e)}`);
+      return true;
+    }
   }
 
   /**
@@ -4292,7 +4285,7 @@ export class Sync {
     if (st?.phase === "copying" || this.rebuildingNow?.source === source && this.rebuildingNow.kind === "copy") return `it is being read whole: ${joins}`;
     if (st?.phase === "failed") return `its first sync failed (${(st.error ?? "").split("\n")[0]}): ${joins}`;
     const b = this.behind.get(source);
-    if (!this.needsCopy(t) && b !== undefined) return this.joinPending(t) ? this.joinWaitWords(this.joinWaits.get(source)) : `it is caught up by one poll ${b.why} first`;
+    if (!this.needsCopy(t) && b !== undefined) return `it is caught up by one poll ${b.why} first`;
     // synced, caught up, and not yet polled (`pollable`): its rebuild's last writer's turn, or a rebuild still queued
     if (st?.phase === "copied") {
       if (this.rebuildingNow?.source === source && this.rebuildingNow.kind === "compact") return "it is being compacted (its synced data serves as it was): its polls go on once that ends";
@@ -5222,9 +5215,9 @@ export class Sync {
     for (const source of this.behind.keys()) {
       const t = this.tables.get(source);
       // a failed catch-up waits its turn as a failed copy does (`backOff`); the error it recorded says when
-      // one that waits for the transactions open when it joined the publication is queued once they have ended
-      // (issue 1212; `checkJoins`, at each pass's replication check), checked again at `wakeForJoins`' pass
-      if (t !== undefined && !this.needsCopy(t) && !this.reshaping.has(source) && !this.unplaced.has(source) && (this.retries.get(source)?.at ?? 0) <= Date.now() && (!this.replicated(t) || (replicationReady && !this.joinPending(t)))) this.enqueue(source, { kind: "catch-up" });
+      // one that waits for the transactions that write it is queued once they have ended (issue 1212; `checkWriters`, at
+      // each pass's replication check, woken by `wakeForWriters`)
+      if (t !== undefined && !this.needsCopy(t) && !this.reshaping.has(source) && !this.unplaced.has(source) && (this.retries.get(source)?.at ?? 0) <= Date.now() && (!this.replicated(t) || (replicationReady && !this.writersPending(t)))) this.enqueue(source, { kind: "catch-up" });
     }
     // POLL MODE: the tables due (`dueAt`: a polled one past its interval, one whose sync changed), and not a table whose
     // new columns could not be copied (its copy failed above): it is not polled with them
@@ -5445,19 +5438,20 @@ export class Sync {
         return null;
       }
     }
-    // JOINED THE PUBLICATION WHILE A TRANSACTION THAT WROTE IT WAS OPEN (issue 1212): its poll would not see what that
-    // transaction wrote before the join, nor would the stream. So no row is read until every such transaction has ended:
-    // nothing held meanwhile (the poll from its watermark reads it all), and the pass that checks again queues it
-    // (`work`, `joinWaits`' `checkAt`). Never a failure, and never its back-off
-    if (replication && this.joinPending(t)) {
+    // THE TRANSACTIONS THAT WRITE IT, ENDED FIRST (issue 1212): Postgres never publishes what a transaction wrote before
+    // the table joined the publication, and a poll taken while it is open cannot see it either. So no row is read until
+    // every transaction that wrote the table when this mark's catch-up first began has ended (`writersOverNow`): nothing
+    // held meanwhile (the poll from its watermark reads it all), and the pass that finds them ended queues it again
+    // (`work`). A wait, never a failure, and never its back-off
+    if (replication) {
       let over: boolean;
-      try { over = await this.joinOverNow(t); }
+      try { over = await this.writersOverNow(t, mark); }
       catch (e) {
         await release();
-        await failed("its catch-up could not check the transactions open when it was added to the publication", e);
+        await failed("its catch-up could not read the transactions that write it", e);
         return null;
       }
-      if (!over) { await release(); this.wakeForJoins(); return null; }
+      if (!over) { await release(); this.wakeForWriters(); return null; }
     }
     // J: from the writer's turn on, every batch's changes of this table are held (`applyStreamed`)
     if (replication) await this.onWriter(async () => { if (!this.held.has(t.source)) this.held.set(t.source, noChanges()); this.refreshStreamed(); });
@@ -5512,11 +5506,10 @@ export class Sync {
       if (st !== undefined && st.error !== null) await this.record({ ...st, error: null });
       // a slot made again meanwhile marked it anew: caught up once more. While one is being made, a catch-up ends no
       // mark: its poll may precede a transaction the slot's creation waits for (`prepareReplication` marks it anew)
-      // A table that joined the publication again while it polled (issue 1212): caught up once more, once the
-      // transactions open then have ended
-      if (this.behind.get(t.source) === mark && !this.makingSlot && !this.joinPending(t)) {
+      if (this.behind.get(t.source) === mark && !this.makingSlot) {
         await this.store.writer.run(`DELETE FROM ${MASON_SCHEMA}.catch_up WHERE source = ${literal(t.source)}`);
         this.behind.delete(t.source);
+        this.writerWaits.delete(t.source);
       }
       // ITS JOIN, said with the position it joins at (`refreshStreamed`), on the line that says it was caught up
       this.joinWhy.set(t.source, `caught up ${t.source} by one poll ${mark.why}`);
@@ -5535,8 +5528,7 @@ export class Sync {
    *  `catchUpSide`): a join the stream said itself is not said again */
   private caughtUpTail(t: AddedTable, replication: boolean): string {
     const s = this.syncOf(t);
-    return replication ? (this.behind.has(t.source) ? (this.joinPending(t) ? "it is caught up again once the transactions open when it was added to the publication have ended"
-      : "it is caught up again first (the slot was made again meanwhile)") : "the stream carries what follows once it runs again")
+    return replication ? (this.behind.has(t.source) ? "it is caught up again first (the slot was made again meanwhile)" : "the stream carries what follows once it runs again")
       : s.mode === "off" ? `its sync is off, so it is served as of now: mason sync ${t.source} syncs it again`
         : `the poll keeps it current (${syncWords(s)})`;
   }
@@ -5582,21 +5574,17 @@ export class Sync {
     });
     if (unplaced) return "columns changed";
     const started = Date.now();
-    // JOINED THE PUBLICATION WHILE A TRANSACTION THAT WROTE IT WAS OPEN (issue 1212): checked first, so a wait over is
-    // gone before this poll's snapshot. One left, or one read since, keeps the table marked behind at its swap
-    // (`swapCaughtUp`), caught up again by one poll once those transactions have ended. A check that fails is a wait
-    // left (fail closed)
-    if (holding && this.joinPending(t)) {
-      try { await this.joinOverNow(t); }
-      catch (e) { this.log(`${t.source}: the transactions open when it was added to the publication could not be checked (it stays behind until they are): ${this.errorText(e)}`); }
-    }
+    // THE TRANSACTIONS THAT WRITE IT, READ BEFORE THIS POLL'S SNAPSHOT (issue 1212): one open now may have written it
+    // before it joined the publication, which neither this poll nor the stream would hold. Then the table is swapped in
+    // still behind (`swapCaughtUp`), and `catchUp` waits for them before one more poll
+    const covered = !holding || !(await this.writersOpenNow(t));
     const into: IntoSide = { table: `${t.table}${SIDE_SUFFIX}`, watermark };
     const found = await this.poll(this.rebuilder, [t], { into });
     const f = found[0];
     if (f === undefined) return this.reshaping.has(t.source) ? "columns changed" : "copy again";
     if (into.done === undefined) throw new Error(`the catch-up of ${t.source}'s side table recorded no snapshot (Mason bug: report it, with mason logs)`);
     this.polledNow(t, f.ms);
-    return { ...into.done, rows: f.rows, changed: f.added + f.updated + f.deleted, ms: Date.now() - started, holding, mark };
+    return { ...into.done, rows: f.rows, changed: f.added + f.updated + f.deleted, ms: Date.now() - started, holding, mark, covered };
   }
 
   /**
@@ -5608,8 +5596,8 @@ export class Sync {
    * changes are applied catches it up by one poll, as one that dies inside a catch-up does.
    */
   private async swapCaughtUp(t: AddedTable, side: string, c: SideCaught): Promise<boolean> {
-    // a join still waited for (issue 1212: `catchUpSide` checked before its poll) leaves it behind, as a slot made does
-    const ends = this.behind.get(t.source) === c.mark && !(c.holding && (this.makingSlot || this.joinPending(t)));
+    // writers open as its poll began (issue 1212, `catchUpSide`) leave it behind, as a slot made does
+    const ends = this.behind.get(t.source) === c.mark && !(c.holding && (this.makingSlot || !c.covered));
     await this.swap(t, side, { snapshot: c.snapshot, behind: c.holding || !ends ? WHOLE_READ_WHY : null, caughtUp: { at: c.at, holding: c.holding } });
     return c.holding && ends;
   }

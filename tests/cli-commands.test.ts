@@ -304,6 +304,10 @@ test("mason status and wait in replication mode say where the stream is: its pos
         catchUp: { phase: "polling", from: "2026-10-26T11:58:02.000Z", startedAt: "2026-10-26T12:00:07.000Z", held: 12, retryAt: null }, applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
       { table: "public.events", state: "left-out", why: "publication app_pub does not carry public.events: ALTER PUBLICATION app_pub ADD TABLE public.events", applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
       { table: "public.big", state: "waiting", why: "it is being read whole: it joins once synced and caught up by one poll", applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
+      // its catch-up waiting for the transactions that write it (issue 1212): what it waits for, never its turn
+      { table: "shop.open", state: "catching-up", why: "a transaction that writes it is open on the database: it is caught up by one poll once it ends",
+        catchUp: { phase: "waits", waits: "a transaction that writes it is open on the database: it is caught up by one poll once it ends", from: "2026-10-26T11:58:02.000Z", startedAt: null, held: 0, retryAt: null },
+        applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
     ],
   };
   // read from the module's namespace: this file loads where it is missing, and the test fails by name (scripts/fails-without.ts)
@@ -316,6 +320,7 @@ test("mason status and wait in replication mode say where the stream is: its pos
     "shop.lines     getting the changes made since 2026-10-26 11:58 UTC: reading the changes, for 3.0 s · the stream holds 12 changes of it meanwhile",
     "public.events  left out: publication app_pub does not carry public.events: ALTER PUBLICATION app_pub ADD TABLE public.events",
     "public.big     not streamed yet: it is being read whole: it joins once synced and caught up by one poll",
+    "shop.open      getting the changes made since 2026-10-26 11:58 UTC: a transaction that writes it is open on the database: it is caught up by one poll once it ends · the stream holds 0 changes of it meanwhile",
   ]);
   // a stream that failed says why and when it starts again; a database that could not be asked says so, never a lag of 0
   assert.deepEqual(streamLines({ ...stream, running: false, failure: { error: "replication: the slot is in use\nmore", retryAt: "2026-10-26T12:00:40.000Z" },

@@ -15,6 +15,9 @@
  * - `p1`: added with `sync: off`, then switched with `mason add p1 --sync replication` (its catch-up alone).
  * - `d1`: replicated already, dropped and made again under its name (issue 1208's path), then written to.
  * - `n1`: with a named publication that does not carry it (its gap, said), added to it by its owner.
+ * - `n2`: added to a named publication by its owner, and only then its entry by `mason add` (the review of PR 1215: no
+ *   step of the run saw it join).
+ * While the transaction is open, each says why it waits, on its line and in the stream's part, as a person and in --json.
  *
  * What it needs: IT_POSTGRES_URL (`wal_level = logical`), psql on PATH, and DuckDB's postgres extension. Each test
  * writes only inside a database it creates, `it_join_<own|named>_<random>`, drops it at the end, and runs `mason destroy` on its
@@ -75,7 +78,9 @@ class OpenTransaction {
 }
 
 interface Ran { status: number | null; stdout: string; stderr: string; json: Record<string, unknown> }
-interface Line { error: string | null; state: string | undefined; stream: string | undefined }
+/** a table's line in `mason status --json`: its error, its state in one word, its part in the stream, what its catch-up
+ *  waits for there (`catchUp.waits`, phase `waits`) and on its own line (`kept.waits`), and its line as a person reads it */
+interface Line { error: string | null; state: string | undefined; stream: string | undefined; phase: string | undefined; waits: string | undefined; kept: string | undefined; text?: string }
 
 /** how long a case may take to settle: the run's look at a table's name (30 s), a whole read, and the join's checks */
 const SETTLE_MS = 150_000;
@@ -107,7 +112,7 @@ async function project(publication: "own" | "named") {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   });
   psql(adminUrl!, `CREATE DATABASE ${tag}`);
-  psql(dbUrl, ["a0", "o1", "p1", "d1", "n1"].map((n) => `CREATE TABLE ${n} (id int PRIMARY KEY, v text); INSERT INTO ${n} VALUES (100, '${n} 100')`).join("; "));
+  psql(dbUrl, ["a0", "o1", "p1", "d1", "n1", "n2"].map((n) => `CREATE TABLE ${n} (id int PRIMARY KEY, v text); INSERT INTO ${n} VALUES (100, '${n} 100')`).join("; "));
   const pub = `${tag}_pub`;
   if (publication === "named") psql(dbUrl, `CREATE PUBLICATION ${pub} FOR TABLE a0`);
   ok(mason("init", dbUrl, "--json"), "mason init");
@@ -128,11 +133,21 @@ async function project(publication: "own" | "named") {
   const source = (n: string): string => psql(dbUrl, `SELECT id, v FROM ${n} ORDER BY id`);
   const line = (n: string): Line => {
     const j = mason("status", "--json").json;
-    const row = (j.tables as Array<{ table: string; error: string | null; sync?: { state: string } }> | undefined)?.find((x) => x.table === `public.${n}`);
-    const stream = (j.stream as { tables?: Array<{ table: string; state: string }> } | undefined)?.tables?.find((x) => x.table === `public.${n}`);
-    return { error: row?.error ?? null, state: row?.sync?.state, stream: stream?.state };
+    const row = (j.tables as Array<{ table: string; error: string | null; sync?: { state: string }; kept?: { waits?: string } }> | undefined)?.find((x) => x.table === `public.${n}`);
+    const stream = (j.stream as { tables?: Array<{ table: string; state: string; catchUp?: { phase: string; waits?: string } }> } | undefined)?.tables?.find((x) => x.table === `public.${n}`);
+    return { error: row?.error ?? null, state: row?.sync?.state, stream: stream?.state, phase: stream?.catchUp?.phase, waits: stream?.catchUp?.waits, kept: row?.kept?.waits };
   };
   const said = (l: Line): boolean => l.state === "synced" && l.stream === "streamed";
+  /** WHY IT WAITS, said while the transaction is open: in the stream's part (`--json`), on the table's own line, and in
+   *  what a person reads (both of mason status's lines), never "waiting its turn" */
+  const saysItWaits = (n: string, l: Line): void => {
+    const words = /^a transaction that writes it is open on the database, and Postgres never publishes what a transaction wrote before its table was added to the publication: it is caught up by one poll once it ends/;
+    assert.equal(l.phase, "waits", `${n}: ${JSON.stringify(l)}`);
+    assert.match(l.waits ?? "", words, `${n}: ${JSON.stringify(l)}`);
+    assert.match(l.kept ?? "", words, `${n}: ${JSON.stringify(l)}`);
+    assert.doesNotMatch(l.text ?? "", /waiting its turn/, `${n}:\n${l.text}`);
+    assert.equal((l.text ?? "").split("a transaction that writes it is open on the database").length - 1, 2, `${n}: its table line and its stream line:\n${l.text}`);
+  };
   /** until `n` is current, and at every look before, never said current while it serves other rows than the source's */
   const settles = async (n: string, what: string): Promise<void> => {
     await sleep(3_000);
@@ -154,9 +169,10 @@ async function project(publication: "own" | "named") {
       if (Date.now() > end) throw new Error(`${what}: never served ${rows}: ${JSON.stringify(line(n))}\nserved:\n${served(n)}`);
     }
     await sleep(quietMs);
-    return line(n);
+    // and its lines as a person reads them, once
+    return { ...line(n), text: mason("status").stdout.split("\n").filter((x) => x.includes(`public.${n}`)).join("\n") };
   };
-  return { dbUrl, pub, served, source, line, said, settles, joined, mason, ok };
+  return { dbUrl, pub, served, source, line, said, saysItWaits, settles, joined, mason, ok };
 }
 
 /** a write lock on `n` held by another session: the open transaction's insert has run */
@@ -183,6 +199,7 @@ test("sync: replication, Mason's own publication — a table that joins it while
     assert.equal(p.served("o1"), "100\to1 100 updated\n500\to1 500 before the join\n501\to1 501 after the join");
     // and while the transaction was open it was never said current: what it wrote before the join was not in
     assert.ok(!p.said(l), `o1 was said current while a transaction that wrote it before it joined was open: ${JSON.stringify(l)}`);
+    p.saysItWaits("o1", l);
   });
 
   await t.test("p1: switched from sync: off to replication while a transaction that inserted into it is open", async () => {
@@ -199,6 +216,7 @@ test("sync: replication, Mason's own publication — a table that joins it while
     assert.equal(p.served("p1"), "100\tp1 100 updated\n500\tp1 500 before the join\n501\tp1 501 after the join");
     // and while the transaction was open it was never said current: what it wrote before the join was not in
     assert.ok(!p.said(l), `p1 was said current while a transaction that wrote it before it joined was open: ${JSON.stringify(l)}`);
+    p.saysItWaits("p1", l);
   });
 
   await t.test("d1: dropped and made again under its name, then written to by a transaction open across its join", async () => {
@@ -216,6 +234,7 @@ test("sync: replication, Mason's own publication — a table that joins it while
     assert.equal(p.served("d1"), "200\tnew d1 200 updated\n500\td1 500 before the join\n501\td1 501 after the join");
     // and while the transaction was open it was never said current: what it wrote before the join was not in
     assert.ok(!p.said(l), `d1 was said current while a transaction that wrote it before it joined was open: ${JSON.stringify(l)}`);
+    p.saysItWaits("d1", l);
   });
 
   // and nothing else was disturbed: the table that was there from the start is current
@@ -244,6 +263,26 @@ test("sync: replication, a named publication — a table its owner adds to it wh
     assert.equal(p.served("n1"), "100\tn1 100 updated\n500\tn1 500 before the join\n501\tn1 501 after the join\n600\tn1 600 after the join");
     // and while the transaction was open it was never said current: what it wrote before the join was not in
     assert.ok(!p.said(l), `n1 was said current while a transaction that wrote it before it joined was open: ${JSON.stringify(l)}`);
+    p.saysItWaits("n1", l);
+  });
+
+  // THE REVIEW OF PR 1215: the owner adds the table to the publication while the transaction is open, and only then is
+  // its entry added. No publication step of the run sees it join: the catch-up reads the table's writers all the same
+  await t.test("n2: added to the publication by its owner while a transaction that inserted into it is open, then mason add n2", async () => {
+    const tx = new OpenTransaction(p.dbUrl);
+    await tx.run("BEGIN");
+    await tx.run("INSERT INTO n2 VALUES (500, 'n2 500 before the join')");
+    psql(p.dbUrl, `ALTER PUBLICATION ${p.pub} ADD TABLE n2`);
+    p.ok(p.mason("add", "n2", "--sync", "replication", "--json"), "mason add n2");
+    const l = await p.joined("n2", /^100\tn2 100$/, "n2 synced");
+    await tx.run("INSERT INTO n2 VALUES (501, 'n2 501 after the join')");
+    await tx.run("UPDATE n2 SET v = 'n2 100 updated' WHERE id = 100");
+    await tx.run("COMMIT");
+    await tx.end();
+    await p.settles("n2", "n2");
+    assert.equal(p.served("n2"), "100\tn2 100 updated\n500\tn2 500 before the join\n501\tn2 501 after the join");
+    assert.ok(!p.said(l), `n2 was said current while a transaction that wrote it before it joined was open: ${JSON.stringify(l)}`);
+    p.saysItWaits("n2", l);
   });
 
   await p.settles("a0", "a0");

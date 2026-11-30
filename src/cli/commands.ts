@@ -412,7 +412,8 @@ export function keptAge(t: Pick<TableState, "table" | "kept" | "sync">, now: num
   // never kept current by design — so never "not kept current" (issue 834)
   if (t.sync?.state === "catching-up" && k !== undefined && k.by !== "generated") {
     const at = k.by === "recopy" ? k.syncedAt ?? k.copiedAt : k.syncedAt;
-    return `${CATCHING_UP} (${at === null ? "never synced" : `last synced ${agoText(at, now)}`})`;
+    // its catch-up waiting for the transactions that write it to end, said as such (issue 1212)
+    return `${CATCHING_UP} (${at === null ? "never synced" : `last synced ${agoText(at, now)}`})${k.by === "replication" && k.waits !== undefined ? ` — ${k.waits}` : ""}`;
   }
   if (k?.by === "replication") {
     // being compacted: served as of the moment its changes began to be kept aside, and said so (issue 904)
@@ -489,7 +490,7 @@ export function streamLines(st: StreamStatus, now = Date.now()): string[] {
     rows.push([t.table, t.state === "streamed" ? `streamed${counts}`
       : t.state === "catching-up" && c !== undefined
         ? `getting the changes made ${c.from ? `since ${c.from.slice(0, 16).replace("T", " ")} UTC` : t.why?.replace(/^caught up by one poll /, "") ?? ""}: ` +
-          `${c.phase === "queued" ? (c.retryAt ? `its last catch-up failed, tried again after ${c.retryAt.slice(11, 16)} UTC (mason logs says why)` : "waiting its turn") : c.phase === "polling" ? "reading the changes" : "applying the changes"}` +
+          `${c.phase === "waits" ? c.waits ?? "waiting for the transactions that write it to end" : c.phase === "queued" ? (c.retryAt ? `its last catch-up failed, tried again after ${c.retryAt.slice(11, 16)} UTC (mason logs says why)` : "waiting its turn") : c.phase === "polling" ? "reading the changes" : "applying the changes"}` +
           `${c.startedAt ? `, for ${spanText(since(c.startedAt))}` : ""} · the stream holds ${n(c.held)} change${c.held === 1 ? "" : "s"} of it meanwhile${total(t) ? counts : ""}`
       : t.state === "compacting" ? `being compacted: ${n(t.compacting?.held ?? 0)} change${t.compacting?.held === 1 ? "" : "s"} kept aside, applied when it ends${counts}`
       : t.state === "left-out" ? `left out: ${t.why ?? ""}`
@@ -629,7 +630,8 @@ const STATUS_USAGE = `usage: mason status [--json]
     its first sync, it is being read whole, its first sync failed, it is read again whole, caught up first) }
     or { by: recopy, copiedAt, syncedAt, pending (only when it applies, as the poll's) }
     or { by: replication, slot, state (streamed, catching-up, compacting, waiting, left-out), why, position, lastCommit,
-    notRunning (why the stream is not running, null when it is) }; each with promisedSeconds (the age of
+    notRunning (why the stream is not running, null when it is), waits (only while its catch-up waits for the
+    transactions that write it to end: what it waits for) }; each with promisedSeconds (the age of
     its synced data past which it is behind: poll, its interval plus the larger of 60 s and twice its last poll;
     replication, 120 s; off, null) and lateWhy (what would make it late now: the pass's or its own poll's
     time, which Mason waits four times, the stream not running). A table being synced by hand now (mason sync, the
@@ -645,8 +647,9 @@ const STATUS_USAGE = `usage: mason status [--json]
     database), walStatus (reserved, extended, unreserved, lost), safeWalSizeBytes (the WAL left before Postgres
     invalidates it; null: max_slot_wal_keep_size unset, nothing caps it), at } or { error }, publication, running, failure, position,
     applied, database: { lsn, at } or { error }, lag: { bytes, seconds }, lastBatch: { appliedAt, committedAt },
-    tables: [{ table, state (streamed, catching-up, compacting, waiting, left-out), why, catchUp: { phase (queued, polling,
-    applying), from, startedAt, held, retryAt }, compacting: { held (the changes kept aside until it ends) }, applied: { inserts, updates, deletes, truncates } }] }.
+    tables: [{ table, state (streamed, catching-up, compacting, waiting, left-out), why, catchUp: { phase (queued, waits,
+    polling, applying), waits (what it waits for, while it waits for the transactions that write it to end), from,
+    startedAt, held, retryAt }, compacting: { held (the changes kept aside until it ends) }, applied: { inserts, updates, deletes, truncates } }] }.
     jsonPaths: [{ table, column, steps, either, canonical, asText (false: a path's -> and ->> share it), name,
     state (waiting, backfilling, ready, dropped), rowsTotal, rowsDone, marked, statements, slowestMs, totalMs,
     fill: { rows, bytesPerRow, seconds, basis (measured: from the last fill of its column; disk or text: modelled from

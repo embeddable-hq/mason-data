@@ -221,20 +221,23 @@ paths:
   exists, joins the stream only once caught up, and a key's changes replayed in commit order end at its state whatever
   they start from; a slot new to the copy is caught up the same way, by ONE poll from the watermarks, never a fresh
   copy. (`src/duck/stream.ts`; "Logical replication")
-- **A table that joins the publication is caught up only once every transaction that wrote it before the join has
-  ended** (issue 1212: Postgres publishes none of an open transaction's changes from before an `ALTER PUBLICATION … SET
-  TABLE`, the catch-up's poll ran while it was open, and the row was lost while `mason status` said synced and
-  streamed). Every join is read where the publication is set or verified (`prepareReplication`: Mason's own made or set
-  to carry a table, a named one that carries a table it did not, and at a run's first check every replicated table not
-  in the stream yet), by ONE read of `pg_locks` right after it (`readJoins`, `joinedSql`: the transactions holding a
-  write lock on the table or a partition of it), never `pg_stat_activity`, which hides other roles. A table with a wait
-  (`joinWaits`, `joinsUnread`; `joinPending`) is not queued for its catch-up, a catch-up checks before its poll
-  (`joinOverNow`), and no catch-up or swap ends its mark while one is left (`catchUp`, `swapCaughtUp`). Each pass checks
-  again (`checkJoins`, `openSql`: which of those ids are still locked), woken by `wakeForJoins` after a quarter of the
-  wait, 2 s to 30 s. No lock is taken and nothing waits on the database. A read or check that fails leaves the wait
-  (fail closed), said once, and never fails the pass. On a standby the snapshot decides instead (`joinWaitOver`).
-  DETECTOR: `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`. ("A table that joins a
-  publication")
+- **A replicated table's catch-up covers it only once every transaction that writes it, read as that catch-up first
+  begins, has ended** (issue 1212: Postgres publishes none of an open transaction's changes from before its table joined
+  the publication, the catch-up's poll ran while it was open, and the row was lost while `mason status` said synced and
+  streamed). Read at the CATCH-UP, never at the join: a join no step of the run sees (an owner's `ADD TABLE` before the
+  entry is added; an `ALTER PUBLICATION` committed before its step failed) lost the row in the review of PR 1215, and
+  nothing reaches the stream without a catch-up. ONE read of `pg_locks` (`writersSql`: the transactions holding a write
+  lock on the table or a partition of it, found in `pg_inherits`, never `pg_partition_tree`, which locks every
+  partition), never `pg_stat_activity`, which hides other roles: once a mark (`writerWaits`, `writersOverNow`), so a
+  busy table's later writers never hold it back; before a whole sync's catch-up poll too (`writersOpenNow`), which
+  swaps it in still behind when one is open (`swapCaughtUp`). A catch-up that waits holds nothing and reads no row, is
+  not queued (`writersPending`, `work`), is checked at each pass (`checkWriters`, `openSql`: which of those ids are
+  still locked), woken by `wakeForWriters` after a quarter of the wait, 2 s to 30 s, and says what it waits for on its
+  line (`streamTable`: phase `waits`, `catchUp.waits`, `kept.waits`). No lock is taken on a table, and nothing waits on
+  the database. A read that fails is a failed catch-up (backed off), or keeps a whole sync behind; a pass's check that
+  fails leaves the wait, said once, and never fails the pass. On a standby the snapshot decides instead
+  (`writersOver`). DETECTOR: `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`. ("A table
+  that joins a publication")
 - **A batch is committed before it is acknowledged**: whole transactions applied in one DuckDB transaction with the
   position they end at (`_mason.stream_state`), and only then sent to Postgres; a run that dies between skips what its
   record says it applied.

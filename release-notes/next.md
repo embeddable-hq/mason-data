@@ -20,13 +20,14 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   in it. Mason says so on the table's line, with the line to run.
 - **A table that started to be synced with `sync: replication` while a transaction on it was open could lose that
   transaction's changes for good.** This happened when the table was added with `mason add <table> --sync replication`,
-  switched to `sync: replication`, or dropped and made again under its name. Postgres does not publish what a
-  transaction wrote before the table was added to Mason's publication, even when the transaction commits later. Mason's
-  catch-up read ran while the transaction was open, so it missed those writes too. `mason status` said the table was
-  synced and streamed all the same. Now Mason waits for every transaction that wrote the table before it was added to
-  end, and then catches the table up by one poll. Meanwhile its line in `mason status` says what it waits for, and it is
-  not said to be current. Mason checks again within 30 seconds each time, and takes no lock on your database to do it. The same
-  holds when the owner of a publication named in your sources file adds a table to it.
+  switched to `sync: replication`, or dropped and made again under its name. It also happened when the owner of a
+  publication named in your sources file added the table to it. Postgres does not publish what a transaction wrote
+  before its table was added to the publication, even when the transaction commits later. Mason's catch-up read ran
+  while the transaction was open, so it missed those writes too. `mason status` said the table was synced and streamed
+  all the same. Now, before a table is caught up, Mason waits for every transaction that writes it to end. Then it
+  catches the table up by one poll. Meanwhile the table is not said to be current. Its line in `mason status`, in its
+  `--json` and on the web page says what it waits for. Mason checks again within 30 seconds each time, and takes no
+  lock on your tables to do it.
 - **A polled table renamed or dropped on the database failed its poll every few seconds** with the engine's error. A
   table renamed during its first sync waited at least 5 minutes after it was renamed back. Now both are held the same
   way, and their sync goes on soon after the table is back under its name.

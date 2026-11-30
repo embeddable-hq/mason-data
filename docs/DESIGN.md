@@ -824,13 +824,14 @@ PUBLICATION … ADD TABLE`, the table's first change kicks a pass, as for any ga
 
 ### A table that joins a publication (issue 1212, 2026-11-30)
 
-**Decision.** When a replicated table joins the publication, Mason reads which transactions hold a write lock on it,
-once, right after the join. Its catch-up counts as covering the table only once all of them have ended. Until then the
-table is marked behind. A first sync is still read whole and swapped in, but stays behind. A catch-up is not queued,
-and a pass checks again after a quarter of the time it has waited, from 2 s to 30 s. A table joins when Mason's own publication is made or set to carry it (`mason add … --sync
-replication`, a switch to replication, a table made again under its name), and when a named publication carries a
-table it did not carry at the run's last check. The run's first check also reads every replicated table that is not in
-the stream yet as joining, since a run before it may have joined it and kept nothing of that.
+**Decision.** Every catch-up of a replicated table first reads which transactions hold a write lock on the table. It
+counts as covering the table only once all of them have ended. This holds for a whole sync's catch-up before its swap
+and for every later catch-up. The read is made once a catch-up mark, when its catch-up first begins. That is always
+after the publication carries the table, however it came to: Mason's own publication set to carry it (`mason add …
+--sync replication`, a switch to replication, a table made again under its name), a named publication its owner
+changed, or a run before this one. While a catch-up waits, the table stays marked behind and its catch-up is not
+queued. A whole sync is still swapped in, but stays behind. A pass checks again after a quarter of the time it has
+waited, from 2 s to 30 s. The table's line says what it waits for, in `mason status`, its `--json` and on the web page.
 
 **Why.** Found by the review of PR 1209, on Postgres 18.7, with synthetic tables. A transaction inserted a row, the
 table joined Mason's own publication by `mason add o1 --sync replication`, and the transaction inserted another row,
@@ -841,34 +842,47 @@ after it. The catch-up poll ran while the transaction was open, so its snapshot 
 A slot made anew does not have this gap, because its creation waits for every open transaction ("Logical
 replication"). A join waited for nothing.
 
+**Why at the catch-up, and not at the join.** A first version read the writers where the run joins the table to the
+publication. The review of PR 1215 found joins no step of the run sees. The owner of a named publication added a table
+while a transaction on it was open, and only then was its entry added: the row was lost on Postgres 19. A join whose
+`ALTER PUBLICATION` committed before a later query of the same step failed was not seen again either, since the next
+pass found the publication as it should be. A catch-up always follows a join, and nothing reaches the stream without
+one, so the catch-up is the one place that cannot miss a join. Read later than the join, the set is larger, never
+smaller: a transaction that wrote before the join and is still open still holds its lock. The cost is waiting for a
+writer that began after the join, whose changes the stream does carry. The set is read once a mark, so a busy table's
+later writers never hold its catch-up back.
+
 **Why locks, and not the snapshot alone.** The first idea was to wait until the snapshot's `xmin` passed the `xmax` read
-just after the join. That is wrong on its own. A snapshot's `xmax` is the last completed transaction id plus one, not
-the next id to be given. A transaction that took its id after every completed one and is still open is not in the
-snapshot's list, and is at or past its `xmax`. Measured: with one transaction open and nothing completed after its id,
+at the join. That is wrong on its own. A snapshot's `xmax` is the last completed transaction id plus one, not the next
+id to be given. A transaction that took its id after every completed one and is still open is not in the snapshot's
+list, and is at or past its `xmax`. Measured: with one transaction open and nothing completed after its id,
 `pg_current_snapshot()` read `758:758:`, so `xmin >= xmax` held while that transaction was open. `pg_locks` names it.
 A write takes `RowExclusiveLock` or a stronger lock on the table, or on the partition it writes, and holds it until the
-transaction ends. A transaction that has written holds a lock on its own id. So one read of `pg_locks` right after the
-join names every transaction that wrote the table before it and is still open. Each check after it asks only whether
-one of those ids is still locked. `pg_locks` is read by any role. `pg_stat_activity` hides other roles' sessions, which
-is why a slot made anew is not waited for that way ("Logical replication").
+transaction ends. A transaction that has written holds a lock on its own id. So one read of `pg_locks` names every
+transaction that wrote the table and is still open. Each check after it asks only whether one of those ids is still
+locked. `pg_locks` is read by any role. `pg_stat_activity` hides other roles' sessions, which is why a slot made anew
+is not waited for that way ("Logical replication").
 
-**What it costs.** No lock is taken and nothing waits on the database. The join's read is one statement over
-`pg_locks` and the snapshot, and each check is one more, on the connection a pass already opens. A catch-up about to
-poll a table that waits checks once more, on a connection of its own. A pass runs at each
-check while a table waits, so a transaction left open for an hour costs a pass every 30 s for that hour. Only the
-transactions that wrote the table are waited for, so a long transaction elsewhere does not hold a new table back.
+**What it costs.** No lock is taken on a table, and nothing waits on the database. The partitions are found in
+`pg_inherits`. `pg_partition_tree` is not used, because it takes `AccessShareLock` on every partition, so a `TRUNCATE`
+held open on one blocked the read (the review of PR 1215). Measured on Postgres 18.7 with a `TRUNCATE` held open on a
+nested partition: the read named it and returned at once. A catch-up opens one short connection for the read, about
+2 to 7 ms on an idle server, round trip included. A pass runs at each check while a table waits, so a transaction left
+open for an hour costs a pass every 30 s for that hour. Only the transactions that wrote the table are waited for, so a
+long transaction elsewhere does not hold a table back.
 
 **What is left.**
 - On a standby, `pg_locks` holds none of the primary's transactions. There the snapshot decides: every transaction
-  running when the join was read must have ended. A transaction that took its id after every transaction completed by
-  then is not covered. On a busy primary another transaction completes within milliseconds, so this needs an idle
-  primary and a transaction open across the owner's `ADD TABLE`.
-- A named publication whose owner drops a table from it and adds it back between two of Mason's checks is not seen to
-  join. Changes made while it was out of the publication are never published, whatever Mason does.
+  running at the read must have ended. A transaction that took its id after every transaction completed by then is not
+  covered. On a busy primary another transaction completes within milliseconds, so this needs an idle primary and a
+  transaction open across the owner's `ADD TABLE`.
+- A named publication whose owner drops a synced table from it and adds it back between two of Mason's checks is not
+  seen to leave. Changes made while it was out are never published, and no catch-up runs. The `pg_publication_rel`
+  row's oid changes at such a re-add, so it could be detected.
 
-**Where.** `src/duck/publication.ts` (`JoinWait`, `joinedSql`, `openSql`, `joinWaitOver`, `joinRecheckMs`),
-`src/duck/sync.ts` (`prepareReplication`, `ensurePublication`, `readJoins`, `checkJoins`, `joinPending`, `catchUp`,
-`catchUpSide`, `swapCaughtUp`); `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`.
+**Where.** `src/duck/publication.ts` (`WriterWait`, `writersSql`, `openSql`, `writersOver`, `writersRecheckMs`),
+`src/duck/sync.ts` (`writersOverNow`, `writersOpenNow`, `checkWriters`, `writersPending`, `catchUp`, `catchUpSide`,
+`swapCaughtUp`, `streamTable`); `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`.
 
 ### One entry's problem holds its table alone (issue 1074, 2026-11-16)
 

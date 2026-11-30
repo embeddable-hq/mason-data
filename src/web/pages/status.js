@@ -139,7 +139,8 @@ export function keptAge(t, now = Date.now()) {
   const k = t.kept;
   if (t.sync?.state === "catching-up" && k !== undefined && k.by !== "generated") {
     const at = k.by === "recopy" ? k.syncedAt ?? k.copiedAt : k.syncedAt;
-    return `${CATCHING_UP} (${at === null ? "never synced" : `last synced ${syncedAgo(at, now)}`})`;
+    // its catch-up waiting for the transactions that write it to end, said as such (issue 1212)
+    return `${CATCHING_UP} (${at === null ? "never synced" : `last synced ${syncedAgo(at, now)}`})${k.by === "replication" && k.waits ? ` — ${k.waits}` : ""}`;
   }
   if (k?.by === "replication") {
     if (k.state === "compacting") return `replicated, ${k.syncedAt === null ? "never synced" : `last synced ${syncedAgo(k.syncedAt, now)}`} — ${k.why ?? "it is being compacted"}`;

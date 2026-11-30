@@ -205,6 +205,9 @@ const HEALTH = (kind: string, word: string) => new RegExp(`^<div class="health $
 
 // ------------------------------------------------------------------ the DOM-free helpers, held to the commands'
 
+/** what a catch-up that waits for the transactions that write its table says (src/duck/sync.ts `writersWords`, issue 1212) */
+const WAITS = "a transaction that writes it is open on the database, and Postgres never publishes what a transaction wrote before its table was added to the publication: it is caught up by one poll once it ends (checked again within 30 s)";
+
 test("the helpers: a share as the commands' percent, seconds left and a span as theirs, every value escaped", () => {
   const percent = fn<[number], string>("percent"), leftText = fn<[number | null], string>("leftText"), duration = fn<[number], string>("duration"), esc = fn<[unknown], string>("esc");
   assert.deepEqual([0, 0.157, 0.999, 1, 1.4, -1].map(percent), ["0%", "15%", "99%", "100%", "100%", "0%"]);
@@ -458,6 +461,10 @@ test("behind, left out, a failed catch-up, a stream down, off: each table's line
     ["catching up, replicated", [{ ...copied("public.orders", 2_000_000, ago(5)), behind: "after its whole read", rebuilding: "catch-up",
       kept: { by: "replication", slot: "s", state: "catching-up", why: "caught up by one poll after its whole read", position: "0/1", lastCommit: null, notRunning: null,
         syncedAt: ago(5), promisedSeconds: 120, lateWhy: "caught up by one poll after its whole read" } } as CopyState]],
+    // its catch-up waiting for the transactions that write it to end (issue 1212): said on its line, never its turn
+    ["waits for its writers", [{ ...copied("public.orders", 2_000_000, ago(5)), behind: "after its whole read",
+      kept: { by: "replication", slot: "s", state: "catching-up", why: WAITS, position: "0/1", lastCommit: null, notRunning: null, waits: WAITS,
+        syncedAt: ago(5), promisedSeconds: 120, lateWhy: WAITS } } as CopyState]],
     // being compacted, its changes kept aside (issue 904): as of the moment they began to be, said so, and behind past its promise
     ["compacting", [{ ...copied("public.orders", 2_000_000, ago(7200)), rebuilding: "compact",
       kept: { by: "replication", slot: "s", state: "compacting", why: COMPACTING, position: "0/1", lastCommit: null, notRunning: null,
@@ -489,7 +496,10 @@ test("behind, left out, a failed catch-up, a stream down, off: each table's line
   assert.deepEqual(words, { "behind, the pass": "warn Behind unsynced", "behind, its own poll": "warn Behind unsynced", "left out": "bad Failed failed", "a failed catch-up": "bad Failed failed",
     "a stream down past its bound": "warn Behind unsynced", "behind, recopied": "warn Behind unsynced", off: "ok Synced done", synced: "ok Synced done",
     "catching up, off": "warn Finishing sync catching-up", "catching up, polled": "warn Finishing sync catching-up", "catching up, replicated": "warn Finishing sync catching-up",
-    compacting: "ok Synced done", "compacting, behind": "warn Behind unsynced" });
+    "waits for its writers": "warn Finishing sync catching-up", compacting: "ok Synced done", "compacting, behind": "warn Behind unsynced" });
+  // waiting for the transactions that write it (issue 1212): what it waits for, on mason status's line and the page's alike
+  assert.equal(tableLine(stateOf(states.find(([n]) => n === "waits for its writers")![1], { now: NOW }).tables.find((x) => x.table === "public.orders")!, NOW).what,
+    `2,000,000 rows · synced · ${commands.CATCHING_UP} (last synced 5 s ago) — ${WAITS}`);
   // being compacted, its words on mason status's line and the page's alike (issue 904)
   const compacting = (name: string): string => tableLine(stateOf(states.find(([n]) => n === name)![1], { now: NOW }).tables.find((x) => x.table === "public.orders")!, NOW).what;
   assert.equal(compacting("compacting"), `2,000,000 rows · synced · replicated, last synced 30 s ago — ${COMPACTING}`);
@@ -2760,9 +2770,9 @@ test("Finishing sync: the label of a table getting the changes made during its f
   assert.doesNotMatch(textOf(html), /Catching up|caught up by one poll/);
   assert.match(textOf(html), /Getting the changes made since it was last synced\. You can query it meanwhile\./);
   const stream = fn<[unknown, number], { tables: Array<[string, string]> }>("streamRows");
-  for (const [phase, words] of [["queued", "waiting its turn"], ["polling", "reading the changes"], ["applying", "applying the changes"]]) {
+  for (const [phase, words] of [["queued", "waiting its turn"], ["waits", "a transaction that writes it is open on the database"], ["polling", "reading the changes"], ["applying", "applying the changes"]]) {
     const st = { ...STREAM, tables: [{ table: "public.orders", state: "catching-up", why: null, applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 },
-      catchUp: { phase, from: "2026-10-27T14:02:00.000Z", startedAt: null, held: 0, retryAt: null } }] };
+      catchUp: { phase, ...(phase === "waits" ? { waits: WAITS } : {}), from: "2026-10-27T14:02:00.000Z", startedAt: null, held: 0, retryAt: null } }] };
     assert.match(stream(st, NOW).tables[0]![1], new RegExp(`^getting the changes made since 2026-10-27 14:02 UTC: ${words}`), phase);
   }
 });
