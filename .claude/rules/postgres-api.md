@@ -55,8 +55,9 @@ differ from Postgres — the engine's own rules (what is answered, what is refus
   left a table out stops at the tables' last statement (the roles' grants are made from the next try's schema: a grant
   on a table left out failed the start) and is rolled back, and the next try runs on the instance already booted. Why:
   a boot each, ~2 s, and a session's first statement waited for all of them. **A check of the tables (`PgCatalog.probe`) starts nothing
-  where the catalog's own facts decide it** (`catalogVerdict`: its types, the ones a btree key takes, collations, read
-  once at its first start, `FACTS_SQL`; and the types it said it lacks). It is fail closed: a table is decided held only
+  where the catalog's own facts decide it** (`catalogVerdict`: its types, the ones a btree key takes, collations, which
+  ship as `catalog-facts.ts`, held to `FACTS_SQL`'s answer by a test so a new PGlite fails until it is written again
+  with `UPDATE_FIXTURE=1`; and the types it said it lacks). It is fail closed: a table is decided held only
   when every statement `catalogDdlOwned` makes for it is one the catalog takes, and anything the rules do not cover is a
   start. A new kind of statement in `catalogDdlOwned` gets its rule there, or `catalogVerdict` sends every table to a
   start. Why: a start at each change of the tables, and 10 tables added took 29 s against 5 s. DETECTOR:

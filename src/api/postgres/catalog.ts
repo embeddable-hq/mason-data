@@ -39,6 +39,7 @@ import { fileURLToPath } from "node:url";
 import { runnable } from "../../lib/runnable.ts";
 import { NO_ROLE_CATALOG, type RoleGrants } from "../../duck/grants.ts";
 import { renderWhere, tableSql } from "../../duck/row-filter.ts";
+import { CATALOG_FACTS } from "./catalog-facts.ts";
 import { cstr, frame, splitFrames } from "./protocol.ts";
 import { HELD_ROW_INPUT, HELD_TYPE_INPUT, madeTypeName, PG_API_TYPE_SPELLING, typeNameParts, type PgCollation, type PgJoin, type PgSchema, type PgTable } from "./schema.ts";
 
@@ -564,9 +565,7 @@ const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : S
 
 type Reply = { id: number; ok: true; bytes?: Uint8Array; rows?: Record<string, unknown>[]; refused?: Array<{ statement: string; message: string }>;
   /** a start's tables whose DDL the catalog refused (catalog-worker.ts): it is rolled back, the instance kept booted */
-  leftOut?: Array<{ table: string; at: number; reason: string }>;
-  /** the catalog's own facts (catalog-worker.ts `FACTS_SQL`), when asked */
-  facts?: Array<{ k: string; v: string }> } | { id: number; ok: false; message: string; at?: number; reason?: string };
+  leftOut?: Array<{ table: string; at: number; reason: string }> } | { id: number; ok: false; message: string; at?: number; reason?: string };
 
 /** the schema without the tables `keys` names (`tableKey`): a join to one of them is a comment again (`isForeignKey`) */
 function withoutTables(schema: PgSchema, keys: ReadonlySet<string>): PgSchema {
@@ -592,9 +591,12 @@ export function leftOutReason(table: PgTable, reason: string, missing: ReadonlyS
 }
 
 /**
- * THE CATALOG'S OWN FACTS, read once from an instance before any DDL (catalog-worker.ts `FACTS_SQL`): the types of
- * pg_catalog a column can have, those a primary key or unique index takes, those that take a collation (each as
- * format_type spells it), and the collations (`collationKey`).
+ * THE CATALOG'S OWN FACTS (`catalogVerdict`), as `FACTS_SQL` reads them from an instance with no DDL of Mason's: the
+ * types of pg_catalog a column can have, those a primary key or unique index takes, those that take a collation (each as
+ * format_type spells it), and the collations (`collationKey`). They are its Postgres build's, the same at every start,
+ * so they ship with Mason (catalog-facts.ts): no check starts the catalog to read them. tests/postgres-api/catalog.test.ts
+ * holds that file to `FACTS_SQL`'s answer, so a catalog that answers otherwise (a new PGlite) fails until it is written
+ * again (`UPDATE_FIXTURE=1`).
  */
 export interface CatalogFacts {
   types: ReadonlySet<string>;
@@ -603,14 +605,52 @@ export interface CatalogFacts {
   collations: ReadonlySet<string>;
 }
 
+/**
+ * The facts' query, each row a fact (`k`) and its value (`v`):
+ * - `type`: every type of pg_catalog a column can have (no pseudo-type);
+ * - `btree`: those a primary key or unique index takes, as GetDefaultOpClass picks a default btree operator class:
+ *   exactly one of the type's own, else of those it is binary coercible to, exactly one of its category's preferred
+ *   type, else exactly one (`character varying` takes text's, its preferred, over `character`'s). Base types only, never
+ *   an array, composite, range or enum, which a polymorphic class (array_ops, record_ops …) takes too;
+ * - `collatable`: those that take a collation;
+ * - `collation`: every collation usable under UTF8, as `[schema, name]`.
+ */
+export const FACTS_SQL = `SELECT 'type' AS k, pg_catalog.format_type(t.oid, NULL) AS v FROM pg_catalog.pg_type t
+  WHERE t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND t.typisdefined AND t.typtype <> 'p'
+UNION ALL SELECT 'btree', pg_catalog.format_type(t.oid, NULL) FROM pg_catalog.pg_type t
+  WHERE t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND t.typisdefined AND t.typtype = 'b' AND t.typcategory <> 'A' AND CASE
+    (SELECT count(*) FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a ON a.oid = o.opcmethod WHERE a.amname = 'btree' AND o.opcdefault AND o.opcintype = t.oid)
+    WHEN 1 THEN true
+    WHEN 0 THEN (SELECT count(*) FILTER (WHERE p.typispreferred AND p.typcategory = t.typcategory) = 1
+        OR (count(*) FILTER (WHERE p.typispreferred AND p.typcategory = t.typcategory) = 0 AND count(*) = 1)
+      FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am a ON a.oid = o.opcmethod JOIN pg_catalog.pg_type p ON p.oid = o.opcintype
+      JOIN pg_catalog.pg_cast c ON c.castsource = t.oid AND c.casttarget = o.opcintype AND c.castmethod = 'b' AND c.castcontext = 'i'
+      WHERE a.amname = 'btree' AND o.opcdefault)
+    ELSE false END
+UNION ALL SELECT 'collatable', pg_catalog.format_type(t.oid, NULL) FROM pg_catalog.pg_type t
+  WHERE t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND t.typisdefined AND t.typtype <> 'p' AND t.typcollation <> 0
+UNION ALL SELECT 'collation', pg_catalog.json_build_array(n.nspname, c.collname)::text FROM pg_catalog.pg_collation c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace WHERE c.collencoding IN (-1, pg_catalog.pg_char_to_encoding('UTF8'))`;
+
+/** the facts as `FACTS_SQL` answers them, each list sorted: catalog-facts.ts is this, written */
+export type CatalogFactLists = { type: readonly string[]; btree: readonly string[]; collatable: readonly string[]; collation: readonly string[] };
+
+/** `FACTS_SQL`'s rows as lists */
+export function catalogFactLists(rows: ReadonlyArray<{ k: string; v: string }>): CatalogFactLists {
+  const of = (k: string): string[] => rows.filter((r) => r.k === k).map((r) => r.v).sort();
+  return { type: of("type"), btree: of("btree"), collatable: of("collatable"), collation: of("collation") };
+}
+
 const collationKey = (schema: string, name: string): string => JSON.stringify([schema, name]);
 
-/** the facts from `FACTS_SQL`'s rows */
-export function catalogFacts(rows: ReadonlyArray<{ k: string; v: string }>): CatalogFacts {
-  const of = (k: string): Set<string> => new Set(rows.filter((r) => r.k === k).map((r) => r.v));
-  return { types: of("type"), btree: of("btree"), collatable: of("collatable"),
-    collations: new Set([...of("collation")].map((v) => { const [s, n] = JSON.parse(v) as [string, string]; return collationKey(s, n); })) };
+/** the facts from their lists */
+export function catalogFacts(lists: CatalogFactLists): CatalogFacts {
+  return { types: new Set(lists.type), btree: new Set(lists.btree), collatable: new Set(lists.collatable),
+    collations: new Set(lists.collation.map((v) => { const [s, n] = JSON.parse(v) as [string, string]; return collationKey(s, n); })) };
 }
+
+/** this Mason's catalog's facts (catalog-facts.ts) */
+const SHIPPED_FACTS = catalogFacts(CATALOG_FACTS);
 
 /** a typmod the catalog takes, by the type's own spelling (format_type's, its array's `[]` left off): Postgres's limits */
 const TYPMODS: Readonly<Record<string, (a: number, b: number | undefined) => boolean>> = (() => {
@@ -830,9 +870,8 @@ export class PgCatalog {
   #policies: string[] = [];
   /** the tables the last start left out, and why (`#leaveOut`) */
   #leftOut: ReadonlyMap<string, string> = new Map();
-  /** the catalog's own facts, read at its first start (`CatalogFacts`), and the types it said it lacks since
-   *  (`#leaveOut`): what `probe` decides by without a start (`catalogVerdict`, issue 1206) */
-  #facts: CatalogFacts | null = null;
+  /** the types the catalog said it lacks (`#leaveOut`): with its own facts (`SHIPPED_FACTS`), what `probe` decides by
+   *  without a start (`catalogVerdict`, issue 1206) */
   readonly #missing = new Set<string>();
   /** each table's left-out line as last said, by `tableKey`: said again only when its reason changes, or once it was held between */
   readonly #told = new Map<string, string>();
@@ -952,15 +991,13 @@ export class PgCatalog {
       let started: Extract<Reply, { ok: true }>;
       try {
         started = await this.#ask(db, { op: "init", statements: [CATALOG_BASE_SQL, ...owned.map((s) => s.statement), ...catalogRoles(schema, roles), ...this.#setup],
-          owners: [[], ...owned.map((s) => s.tables)], optional: [...catalogDefaults(schema), ...catalogViews(schema, roles), ...this.#policies],
-          ...(this.#facts === null ? { facts: true } : {}) }, "its start");
+          owners: [[], ...owned.map((s) => s.tables)], optional: [...catalogDefaults(schema), ...catalogViews(schema, roles), ...this.#policies] }, "its start");
       } catch (e) {
         // the half-made worker is discarded so the next `run` tries afresh
         await db.terminate();
         // a client reads this on the wire: the catalog's words, never its engine's name
         throw new Error(`the catalog could not start: ${errorMessage(e)}`, { cause: e });
       }
-      if (started.facts !== undefined) this.#facts = catalogFacts(started.facts);
       const left = started.leftOut ?? [];
       if (left.length === 0) {
         // each left-out default or view: one line, once per schema (the instance starts again after every idle stop)
@@ -1032,8 +1069,6 @@ export class PgCatalog {
   /** the tables the last start left out, and why, in a person's words (`leftOutReason`), by `tableKey` */
   get leftOut(): ReadonlyMap<string, string> { return this.#leftOut; }
 
-  /** the catalog's own facts (`CatalogFacts`), once a start has read them */
-  get facts(): CatalogFacts | null { return this.#facts; }
   /**
    * WHETHER THE CATALOG HOLDS EACH TABLE OF A SCHEMA, asked before any of them is said to be served (issue 1197: every
    * table was said synced while the catalog refused them all). The schema replaces the catalog's, the instance starts,
@@ -1041,12 +1076,12 @@ export class PgCatalog {
    * queries keeps no catalog in memory.
    *
    * NO START WHERE THE CATALOG'S OWN FACTS DECIDE IT (issue 1206: adding 10 tables took 29 s against 5 s, a start for
-   * each): once any start has read them, a schema whose every table they decide (`catalogVerdict`) is answered at once,
-   * on no queue, so a session's statement never waits on it and the instance is left as it is. Where they cannot tell,
-   * the catalog is started as above (fail closed).
+   * each): a schema whose every table they decide (`catalogVerdict`) is answered at once, on no queue, so a session's
+   * statement never waits on it and the instance is left as it is. Where they cannot tell, the catalog is started as
+   * above (fail closed).
    */
   probe(schema: PgSchema): Promise<ReadonlyMap<string, string>> {
-    const decided = this.#facts === null ? null : catalogVerdict(schema, this.#facts, this.#missing);
+    const decided = catalogVerdict(schema, SHIPPED_FACTS, this.#missing);
     if (decided !== null) return Promise.resolve(this.#answer(schema, decided));
     // ONE step on the queue, the schema set inside it: a `replace` the listener makes meanwhile is a step of its own,
     // before or after, and the tables left out are always this schema's (`#ensureStarted` reads the schema it starts)

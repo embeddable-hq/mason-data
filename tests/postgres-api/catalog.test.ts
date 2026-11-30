@@ -6,6 +6,8 @@
  */
 import { test, after } from "node:test";
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { catalogDdl, catalogDefaults, databaseNameSql, PgCatalog } from "../../src/api/postgres/catalog.ts";
 import * as catalogModule from "../../src/api/postgres/catalog.ts";
 import type { PgSchema, PgTable } from "../../src/api/postgres/schema.ts";
@@ -469,6 +471,33 @@ test("one start of the catalog finds every table it refuses, never a boot for ea
   } finally { await own.stop(); }
 });
 
+test("the catalog's facts that ship with Mason are what the catalog answers (catalog-facts.ts, issue 1206)", async () => {
+  // read from the module, not imported by name: the file loads at a commit without them (scripts/fails-without.ts)
+  const m = catalogModule as unknown as { FACTS_SQL?: string; catalogFactLists?: (rows: unknown) => Record<string, readonly string[]> };
+  assert.ok(m.FACTS_SQL !== undefined && m.catalogFactLists !== undefined, "catalog.ts reads the catalog's facts");
+  const own = new PgCatalog({ database: "shop", tables: [] }, { log: () => undefined });
+  try {
+    const lists = m.catalogFactLists((await own.query(m.FACTS_SQL)).rows);
+    const out = [
+      "/**",
+      " * THE CATALOG'S OWN FACTS (catalog.ts `CatalogFacts`, `FACTS_SQL`), as its Postgres build answers them. Written by",
+      " * tests/postgres-api/catalog.test.ts under UPDATE_FIXTURE=1, which otherwise holds this file to the catalog's answer:",
+      " * never edited by hand.",
+      " */",
+      // the import the file makes, beside catalog.ts (a literal here reads as this test's own import: tests/conventions.test.ts)
+      `import type { CatalogFactLists } from "${["./catalog", "ts"].join(".")}";`,
+      "",
+      "export const CATALOG_FACTS: CatalogFactLists = {",
+      ...Object.entries(lists).flatMap(([k, vs]) => [`  ${k}: [`, ...vs.map((v) => `    ${JSON.stringify(v)},`), "  ],"]),
+      "};",
+      "",
+    ].join("\n");
+    const file = fileURLToPath(new URL("../../src/api/postgres/catalog-facts.ts", import.meta.url));
+    if (process.env.UPDATE_FIXTURE === "1") { fs.writeFileSync(file, out); console.log(`UPDATE_FIXTURE=1: wrote ${file}`); return; }
+    assert.equal(fs.readFileSync(file, "utf8"), out, "the catalog answers other facts than catalog-facts.ts holds: UPDATE_FIXTURE=1 writes them, and the diff says what changed");
+  } finally { await own.stop(); }
+});
+
 test("a check of the tables the catalog's facts decide starts no catalog, and what they decide is what a start answers (issue 1206)", async () => {
   const own = new PgCatalog({ database: "shop", tables: [] }, { log: () => undefined });
   const started = async (s: PgSchema): Promise<ReadonlyMap<string, string>> => {
@@ -476,17 +505,15 @@ test("a check of the tables the catalog's facts decide starts no catalog, and wh
     try { await fresh.run(simpleQuery("SELECT 1")); return fresh.leftOut; } finally { await fresh.stop(); }
   };
   try {
-    // the first check reads the facts, at a start: there is none to read them from before
-    const [first, firstBoots] = await boots(() => own.probe(schema));
-    assert.deepEqual([[...first], firstBoots], [[], 1]);
-    // every shape the facts decide is held, with no start; and a start of the catalog holds them all
+    // every shape the facts decide is held, with no start, the first check too; and a start of the catalog holds them all
     const all: PgSchema = { ...ordinary, tables: [...schema.tables, ...ordinary.tables] };
     const [held, heldBoots] = await boots(() => own.probe(all));
     assert.deepEqual([[...held], heldBoots], [[], 0], "decided by the facts: no start");
     assert.equal(own.started, false);
     assert.deepEqual([...await started(all)], [], "a start holds every table the facts said it holds");
-    const verdict = (catalogModule as { catalogVerdict?: (s: PgSchema, f: unknown, m: ReadonlySet<string>) => ReadonlyMap<string, string> | null }).catalogVerdict!;
-    const facts = (own as unknown as { facts: unknown }).facts;
+    const m = catalogModule as unknown as { catalogVerdict: (s: PgSchema, f: unknown, m: ReadonlySet<string>) => ReadonlyMap<string, string> | null; catalogFacts: (l: unknown) => unknown };
+    const verdict = m.catalogVerdict;
+    const facts = m.catalogFacts((await import("../../src/api/postgres/catalog-facts.ts")).CATALOG_FACTS);
     assert.deepEqual(verdict(all, facts, new Set()), new Map());
     // a type the catalog does not know: a start, which learns that it lacks it; then decided without one
     assert.equal(verdict({ ...all, tables: [...all.tables, oid8Table("odd")] }, facts, new Set()), null);

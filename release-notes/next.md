@@ -55,7 +55,7 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   `mason status`, `mason wait` and the log name its columns and the line to add: `exclude: [<columns>]` on its entry in
   the sources file. A query of it is told the same. Any other type the source has and Mason cannot serve is handled the
   same way.
-  - Mason checks this without slowing anything down. Adding tables of ordinary types takes no longer than before, and
-    a query on a table already synced never waits for the check. Many tables Mason cannot serve are found in one
-    check, not one after another. When the check itself cannot be made, a table it has not checked is not served, and
-    its line in `mason status` says why. The next check serves it.
+  - This check does not slow Mason down. Adding tables, and a query on a synced table while they are added, take about
+    as long as in the last release. Many tables Mason cannot serve are found in one check, not one after another. If
+    the check itself cannot be made, a table it has not checked is not served, and its line in `mason status` says
+    why.
