@@ -408,7 +408,7 @@ test("the rest shards are weighed by their files' measured seconds, and a file n
   const rest = weightOf("rest", ROOT);
   const hand: Array<[string, number]> = [["cli-columns-change", 633], ["duck-generated", 331], ["duck-poll", 319], ["duck-pool", 229], ["cli-entry-hold", 650],
     ["cli-table-rename", 225], ["duck-table-rename", 9], ["duck-secret", 204], ["cli-sources", 94], ["duck-serve", 81], ["duck-json-paths", 16],
-    ["cli-source-role", 26], ["not-listed", 3]];
+    ["cli-source-role", 26], ["cli-table-drop", 325], ["not-listed", 3]];
   assert.deepEqual(hand.map(([f]) => rest(T(`integration/${f}.itest.ts`)) / 1000), hand.map(([, s]) => s));
 });
 

@@ -24,7 +24,7 @@ iteration tool: while working, run one file or `IT_ORACLE_ONLY=<regex>`.
 **One file at a time** (`--test-concurrency=1` in `npm run test:integration`): each file runs a listener on a port and a
 store of its own, and two at once double the machine's load and the chance of a port clash.
 
-**CI runs the suite as six jobs**, each with a Postgres of its own (`.github/workflows/ci.yml`): three `rest shard` jobs
+**CI runs the suite as seven jobs**, each with a Postgres of its own (`.github/workflows/ci.yml`): four `rest shard` jobs
 hold every file but the oracle, and three `oracle leg` jobs hold the oracle. `scripts/ci-shards.ts` computes the shards from
 the tree, so a new file lands in one by itself, and `integration (rest)` fails unless every file ran in exactly one.
 **A leg (`IT_ORACLE_LEG=1/3`) is the whole pipeline over a share of the statements**: its own copy and both rounds of
