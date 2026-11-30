@@ -431,14 +431,14 @@ export const syncBody = (table, sync) => ({ table, picked: true, sync, keep: tru
 export const FOLLOW_DEFAULT = "default";
 
 /**
- * WHERE AN ADDED TABLE'S SYNC COMES FROM, in the page's words (issue 1217): "for all tables" when its entry has no `sync:`
- * of its own and it follows the sources file's for all tables, "for this table only" when it has its own, which stays when
+ * WHERE AN ADDED TABLE'S SYNC COMES FROM, in the page's words (issue 1217): "all tables" when its entry has no `sync:`
+ * of its own and it follows the sources file's for all tables, "this table only" when it has its own, which stays when
  * the sync for all tables changes. From `/api/state` `tables[].entry.sync` (its own, or null); null when the run does
  * not say it (a table not added, or an older run).
  */
 export function syncFrom(t) {
   const own = t.entry?.sync;
-  return own === undefined ? null : own === null ? "for all tables" : "for this table only";
+  return own === undefined ? null : own === null ? "all tables" : "this table only";
 }
 
 /** A poll's interval in seconds, from its value as the file writes it (`poll 1h` → 3600), or null for no poll. */
@@ -846,14 +846,16 @@ export function renderTables(s, ui = {}) {
     // the column the header says Sync, so the words alone ("Off"); in the note, where the column gave way, "Sync: Off"
     const keptNow = keptSync(t);
     const syncText = keptNow === null ? null : syncWords(keptNow);
-    // where it comes from (issue 1217): "for all tables" or "for this table only", on a line of its own in the column
+    // where it comes from (issue 1217): "all tables" or "this table only" — in the column a line of its own under the words,
+    // a comma before it said to a screen reader alone; in the note after a comma (the review of PR 1224: no brackets
+    // beside "Live (replication)", and short enough to keep a row two lines tall)
     // (no brackets: "Live (replication)" has its own)
     const from = syncText === null ? null : syncFrom(t);
     const syncCtl = (inNote) => {
       // read-only, a sync the run does not say is not shown: there is no button to label
       if (!t.added || adding_ || (readOnly !== null && syncText === null)) return "";
       const words = inNote ? (syncText === null ? "Sync…" : `Sync: ${syncText}`) : syncText ?? "Choose…";
-      const label = `${esc(words)}${from === null ? "" : ` <span class="sync-from">${esc(from)}</span>`}`;
+      const label = `${esc(words)}${from === null ? "" : inNote ? `<span class="sync-from">, ${esc(from)}</span>` : `<span class="sync-from"><span class="sr">, </span>${esc(from)}</span>`}`;
       return readOnly !== null ? `<span class="syncnow dim" title="${esc(readOnly)}">${label}</span>`
         : `<button type="button" class="small link syncnow" id="${esc(inNote ? syncNoteId(t.table) : syncId(t.table))}" data-choose-sync="${esc(t.table)}"${syncOpen === t.table ? ` aria-expanded="true"` : ""} title="${esc(`Choose how Mason keeps ${name} current`)}">${label}</button>`;
     };

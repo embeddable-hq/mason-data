@@ -82,7 +82,7 @@ let syncs = 0;
  *  added has a synced table's fields under its name, the one removed a table not added's. Reset at each page opened. */
 let follows = false;
 /** A page opened with `{ live: true }` has payments kept by replication on its own entry ("Live (replication)" over
- *  "for this table only", the longest sync label: issue 1217); the others follow the file's, "for all tables";
+ *  "this table only", the longest sync label: issue 1217); the others follow the file's, "all tables";
  *  `{ readOnly: true }` is a server's page whose sources file cannot be changed (the words, no buttons). */
 let variant: { live?: boolean; readOnly?: boolean } = {};
 const addedNow = new Set<string>(), removedNow = new Set<string>();
@@ -350,16 +350,16 @@ const unfit = (p: Page) => p.evaluate<{ labels: number; out: string[] }>(`(() =>
   return { labels: labels.length, out };
 })()`);
 
-test(`every Columns and Sync label reads whole inside its box, "Live (replication) for this table only" included, editable and read-only: 375, 900, 1024, 1280 and 1600 px (issues 1110, 1217)`, { skip: noBrowser }, async () => {
+test(`every Columns and Sync label reads whole inside its box, "Live (replication), this table only" included, editable and read-only: 375, 900, 1024, 1280 and 1600 px (issues 1110, 1217)`, { skip: noBrowser }, async () => {
   const found: string[] = [];
   for (const readOnly of [false, true]) {
     for (const width of [375, 900, 1024, 1280, 1600]) {
       const p = await open(width, { live: true, readOnly });
-      const live = await p.evaluate<number>(`[...document.querySelectorAll("#tables .syncnow")].filter((e) => e.getClientRects().length && /Live \\(replication\\) for this table only/.test(e.textContent)).length`);
+      const live = await p.evaluate<number>(`[...document.querySelectorAll("#tables .syncnow")].filter((e) => e.getClientRects().length && /Live \\(replication\\), this table only/.test(e.textContent)).length`);
       const u = await unfit(p);
       await p.close();
       const what = `${width} px${readOnly ? ", read-only" : ""}`;
-      if (live !== 1) found.push(`${what}: "Live (replication) for this table only" shown ${live} times`);
+      if (live !== 1) found.push(`${what}: "Live (replication), this table only" shown ${live} times`);
       if (u.labels < 14) found.push(`${what}: ${u.labels} labels shown`);
       for (const o of u.out) found.push(`${what}: ${o}`);
     }

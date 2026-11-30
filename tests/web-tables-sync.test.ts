@@ -108,9 +108,9 @@ test("every added table says its sync in its Sync column, in the page's words, a
   const html = renderTables(STATE);
   const text = textOf(html);
   // in its column, under the header Sync, its words alone; in the note (shown where the column gave way) "Sync: …"
-  assert.match(text, /public\.customers Synced .* All columns Off for all tables .* Remove All columns Sync: Off for all tables public\.orders /);
-  assert.match(text, /public\.orders Synced .* All columns Every 5 minutes for this table only .* Remove All columns Sync: Every 5 minutes for this table only public\.events /);
-  assert.match(text, /public\.events Synced .* All columns Live \(replication\) for this table only .* Remove All columns Sync: Live \(replication\) for this table only/);
+  assert.match(text, /public\.customers Synced .* All columns Off , all tables .* Remove All columns Sync: Off , all tables public\.orders /);
+  assert.match(text, /public\.orders Synced .* All columns Every 5 minutes , this table only .* Remove All columns Sync: Every 5 minutes , this table only public\.events /);
+  assert.match(text, /public\.events Synced .* All columns Live \(replication\) , this table only .* Remove All columns Sync: Live \(replication\) , this table only/);
   for (const t of ["public.customers", "public.orders", "public.events"]) {
     const q = t.replace(".", "\\.");
     assert.match(html, new RegExp(`<td class="sync"><button type="button" class="small link syncnow" id="sync-tables-${q}" data-choose-sync="${q}"`), `${t}: its Sync cell`);
@@ -131,8 +131,8 @@ test("read-only: no choice where the project's files are read-only or the page m
     const html = renderTables(s, { syncOpen: "public.customers", syncChoice: choiceOf("public.customers") });
     assert.ok(!html.includes("data-choose-sync"), "no button");
     assert.ok(!html.includes("data-sync-form") && !html.includes("data-save-sync"), "no dialog, even one the model says is open");
-    assert.match(html, /<td class="sync"><span class="syncnow dim" title="[^"]+">Off <span class="sync-from">for all tables<\/span><\/span><\/td>/);
-    assert.match(html, /<span class="fold f-sync"><span class="syncnow dim" title="[^"]+">Sync: Off <span class="sync-from">for all tables<\/span><\/span><\/span>/);
+    assert.match(html, /<td class="sync"><span class="syncnow dim" title="[^"]+">Off<span class="sync-from"><span class="sr">, <\/span>all tables<\/span><\/span><\/td>/);
+    assert.match(html, /<span class="fold f-sync"><span class="syncnow dim" title="[^"]+">Sync: Off<span class="sync-from">, all tables<\/span><\/span><\/span>/);
     assert.ok(textOf(html).includes(note), `the reason, above the list: ${note}`);
     const other = note === pageNote ? "You can't add or remove tables" : "Tables are not added, removed or synced";
     assert.ok(!textOf(html).includes(other), `only its own note: not "${other}"`);
@@ -142,7 +142,7 @@ test("read-only: no choice where the project's files are read-only or the page m
   assert.ok(renderTables(stateOf({ pageReadOnly: true, allow: ["tables"] })).includes('data-choose-sync="public.customers"'));
 });
 
-test("the Sync column says where each table's sync comes from — Every hour for all tables, Off for this table only — from the state's own sync: of its entry, read-only too (issue 1217)", () => {
+test("the Sync column says where each table's sync comes from — Every hour, all tables; Off, this table only — from the state's own sync: of its entry, read-only too (issue 1217)", () => {
   // the file polls every table hourly; orders is off on its own entry, customers follows the file
   const file = parseSourceText("kind: postgres\nurl: x\nsync: poll 1h\ntables:\n  customers: {}\n  orders:\n    sync: off\n", "shop", "/app/mason/sources/shop.yml");
   assert.ok(!("problems" in file));
@@ -159,18 +159,18 @@ test("the Sync column says where each table's sync comes from — Every hour for
   assert.deepEqual(state.source.sync, { default: "poll 1h", written: true, own: 1 }, "the sync for all tables");
   assert.deepEqual(state.tables.filter((t) => t.entry).map((t) => [t.table, t.entry!.sync]), [["public.customers", null], ["public.orders", "off"]], "each entry's own sync:, or null");
   const syncFrom = fn<(t: unknown) => string | null>(tables, "syncFrom");
-  assert.deepEqual(state.tables.map((t) => syncFrom(t)), ["for all tables", "for this table only", null, null], "a table not added says nothing");
+  assert.deepEqual(state.tables.map((t) => syncFrom(t)), ["all tables", "this table only", null, null], "a table not added says nothing");
   const text = textOf(renderTables(state));
-  assert.match(text, /public\.customers Synced .* All columns Every hour for all tables .* Remove All columns Sync: Every hour for all tables public\.orders /);
-  assert.match(text, /public\.orders Synced .* All columns Off for this table only .* Remove All columns Sync: Off for this table only /);
+  assert.match(text, /public\.customers Synced .* All columns Every hour , all tables .* Remove All columns Sync: Every hour , all tables public\.orders /);
+  assert.match(text, /public\.orders Synced .* All columns Off , this table only .* Remove All columns Sync: Off , this table only /);
   // in the column the origin is a line of its own under the words (app.css), and the same in the note
   const html = renderTables(state);
-  assert.match(html, /<td class="sync"><button [^>]*id="sync-tables-public\.orders"[^>]*>Off <span class="sync-from">for this table only<\/span><\/button><\/td>/);
+  assert.match(html, /<td class="sync"><button [^>]*id="sync-tables-public\.orders"[^>]*>Off<span class="sync-from"><span class="sr">, <\/span>this table only<\/span><\/button><\/td>/);
   const css = fs.readFileSync(path.join(WEB, "app.css"), "utf8");
   assert.match(css, /table\.catalog td\.sync \.syncnow \.sync-from \{ display: block; \}/);
   // read-only: the same words, dim, no button
   const ro = renderTables({ ...state, sourcesReadOnly: "The project's files are read-only here (MASON_PROJECT_READONLY=1).", sourcesReadOnlyKind: "deployed" });
-  assert.match(ro, /<td class="sync"><span class="syncnow dim" title="[^"]+">Every hour <span class="sync-from">for all tables<\/span><\/span><\/td>/);
+  assert.match(ro, /<td class="sync"><span class="syncnow dim" title="[^"]+">Every hour<span class="sync-from"><span class="sr">, <\/span>all tables<\/span><\/span><\/td>/);
   // an older run that says no entry's sync: the words alone
   const older = { ...state, tables: state.tables.map((t) => t.entry ? { ...t, entry: { ...t.entry, sync: undefined } } : t) };
   assert.ok(!renderTables(JSON.parse(JSON.stringify(older))).includes("sync-from"));

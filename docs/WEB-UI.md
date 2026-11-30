@@ -162,8 +162,8 @@ followed close it. The icons are Lucide's (ISC), vendored whole under `src/web/v
   says the sync alone, dim, with no button, its title the reason.
 - **Tables**, an added table's **sync**, in its Sync column (`Off`, `Every 5 minutes`, `Live (replication)`, as the run
   keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way), with where it comes
-  from on a line under it: `for all tables` when its entry has no `sync:` of its own and it follows the sources file's
-  top `sync:`, `for this table only` when it has its own (`/api/state` `tables[].entry.sync`, null for none; issue 1217).
+  from on a line under it: `all tables` when its entry has no `sync:` of its own and it follows the sources file's
+  top `sync:`, `this table only` when it has its own (after a comma in the note: `Sync: Off, all tables`) (`/api/state` `tables[].entry.sync`, null for none; issue 1217).
   The words are a button that opens its **Sync choice**, a
   dialog beside it that reads `GET /api/tables/<table>/sync` once, as it opens (never on a timer: it opens a connection
   to the database), and saves with `POST /api/pick` `{ table, picked: true, sync, keep: true }`, as `mason add <table>
