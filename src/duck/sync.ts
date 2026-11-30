@@ -344,6 +344,10 @@ const GONE_SHAPE = "(no table)";
  * the key is asked before the poll reads anything (`poll`'s `keyNotHeld`).
  */
 export const KEY_RETRY_MS = 60_000;
+/** a check of the tables that failed (`schemaBuilt`) is made again after this, then twice as long each time it fails
+ *  again, at most `CATALOG_RETRY_MAX_MS`: a start of the catalog can fail for a while (its deadline under load, a crash) */
+export const CATALOG_RETRY_MS = 5_000;
+export const CATALOG_RETRY_MAX_MS = 5 * 60_000;
 
 /** HOW OFTEN A REPLICATED TABLE HELD BY ITS ENTRY IS LOOKED AT AGAIN (`lookAtHeld`), beside a relation message of it: as
  *  a catch-up refused for its key asks again (`KEY_RETRY_MS`), one catalog row read, no row of the table */
@@ -1458,6 +1462,12 @@ export class Sync {
   private catalogProbe: ((schema: PgSchema) => Promise<ReadonlyMap<string, string>>) | null = null;
   private catalogLeftOut: ReadonlyMap<string, string> = new Map();
   private probedKey = "";
+  /** A CHECK OF THE TABLES THAT FAILED IS MADE AGAIN ON ITS OWN SCHEDULE (the review of PR 1221: a table it left
+   *  unserved stayed so until a restart, since nothing rebuilt the catalog for a `sync: off` table): its timer, and how
+   *  long the next one waits (doubled at each failure, from `catalogRetryMs` to `CATALOG_RETRY_MAX_MS`) */
+  private catalogRetry: TimerAt | null = null;
+  private catalogRetryNextMs: number;
+  private readonly catalogRetryMs: number;
   /**
    * A FIRST SYNC THE CATALOG HAS NOT READ YET (issue 920): marked just before its swap records it copied, when the
    * catalog does not hold the table, and cleared by the first rebuild of the catalog that reads that record
@@ -1629,6 +1639,9 @@ export class Sync {
       lookup?: LookupOptions;
       /** how long a catch-up refused for its key waits before it asks again (`KEY_RETRY_MS`): the default, but in tests */
       keyRetryMs?: number;
+      /** how long a check of the tables that failed waits before it is made again, at first (`CATALOG_RETRY_MS`): the
+       *  default, but in tests */
+      catalogRetryMs?: number;
       /** a test's hold in a key-refused table's catch-up, between its connection and its read of the key
        *  (`keyBackPassed`): what lets a test commit the key's return just before that read */
       onKeyBack?: () => Promise<void> } = {}) {
@@ -1638,6 +1651,8 @@ export class Sync {
     this.store = store; this.source = source; this.log = log; this.intervalMs = intervalMs; this.mode = mode;
     this.streamReportMs = options.streamReportMs ?? 60_000;
     this.keyRetryMs = options.keyRetryMs ?? KEY_RETRY_MS;
+    this.catalogRetryMs = options.catalogRetryMs ?? CATALOG_RETRY_MS;
+    this.catalogRetryNextMs = this.catalogRetryMs;
     this.copyChunkRows = options.copyChunkRows ?? COPY_CHUNK_ROWS;
     this.copyParallel = options.copyParallel ?? COPY_PARALLEL;
     if (!Number.isInteger(this.copyParallel) || this.copyParallel < 1 || this.copyParallel > COPY_PARALLEL_MAX) {
@@ -3021,6 +3036,7 @@ export class Sync {
     if (this.wake !== null) { this.wake.cancel(); this.wake = null; }
     if (this.reportTimer !== null) { clearInterval(this.reportTimer); this.reportTimer = null; }
     if (this.compactTimer !== null) { this.compactTimer.cancel(); this.compactTimer = null; }
+    if (this.catalogRetry !== null) { this.catalogRetry.cancel(); this.catalogRetry = null; }
     if (this.placeTimer !== null) { this.placeTimer.cancel(); this.placeTimer = null; }
     if (this.numbersTimer !== null) { clearTimeout(this.numbersTimer); this.numbersTimer = null; }
     // a removed table's sync being cut short (`cutShort`) is now the stop's to interrupt, with everything else
@@ -7097,9 +7113,26 @@ export class Sync {
       try {
         this.catalogLeftOut = await this.catalogProbe(all.schema);
         this.probedKey = all.key;
+        this.catalogRetryNextMs = this.catalogRetryMs;
+        this.catalogRetry?.cancel();
+        this.catalogRetry = null;
       } catch (e) {
-        // the catalog could not start at all: every statement says so on the wire, and the check is made again at the next rebuild
-        this.log(`the catalog could not be checked for the synced tables (it is checked again at the next rebuild of the catalog): ${this.errorText(e)}`);
+        // the catalog could not start at all: every statement says so on the wire. The check is made again on its own
+        // schedule (`checkCatalogAgain`), whatever else rebuilds the catalog or not
+        const waitMs = this.catalogRetryNextMs;
+        this.catalogRetryNextMs = Math.min(CATALOG_RETRY_MAX_MS, waitMs * 2);
+        const again = `in ${waitMs < 60_000 ? `${Math.round(waitMs / 1000)} s` : `${Math.round(waitMs / 60_000)} min`}`;
+        this.log(`the catalog could not be checked for the synced tables (it is checked again ${again}): ${this.errorText(e)}`);
+        this.checkCatalogAgain(waitMs);
+        // FAIL CLOSED (issue 1206): a table the catalog was not seen to hold is not served. One served before, as it was
+        // then, stays served; any other is left out with why (one the catalog left out before keeps the catalog's reason)
+        const servedBefore = new Set(this.currentSchema.tables.map((t) => JSON.stringify(t)));
+        const unchecked = "the catalog could not check it yet";
+        const why = `${unchecked} (${this.errorText(e).split("\n")[0]}). Mason checks it again ${again}`;
+        this.catalogLeftOut = new Map(tables.filter((t) => !servedBefore.has(JSON.stringify(t))).map((t) => {
+          const key = `${t.schema ?? "public"}.${t.name}`, before = this.catalogLeftOut.get(key);
+          return [key, before !== undefined && !before.startsWith(unchecked) ? before : why] as const;
+        }));
       }
     }
     const kept = tables.filter((t) => !this.catalogLeftOut.has(`${t.schema ?? "public"}.${t.name}`));
@@ -7110,6 +7143,16 @@ export class Sync {
       this.currentSchema = built.schema;
     }
     for (const s of decided) this.joining.delete(s);
+  }
+
+  /** the catalog rebuilt, and its check of the tables made again, `ms` from now (`catalogRetry`); never while stopped */
+  private checkCatalogAgain(ms: number): void {
+    if (this.stopped) return;
+    this.catalogRetry?.cancel();
+    this.catalogRetry = timerAt(Date.now() + ms, () => {
+      this.catalogRetry = null;
+      void this.rebuildSchema().catch((e: unknown) => this.log(`the catalog could not be rebuilt (it is at the next pass): ${this.errorText(e)}`));
+    }, { unref: true });
   }
 
   /**

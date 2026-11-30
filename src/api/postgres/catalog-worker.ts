@@ -5,8 +5,10 @@
  * time on the port and holds a deadline for it; past the deadline it TERMINATES this thread and starts another, so a
  * statement that never ends costs one instance, not the process.
  *
- * Messages in: `{ id, op: "init", statements, optional? }` (start PGlite and run the DDL; the reply names the refused
- * statement, with its place in `statements` as `at` and the catalog's words as `reason`, or the optional ones refused),
+ * Messages in: `{ id, op: "init", statements, owners?, optional? }` (start PGlite and run the DDL; a refused statement
+ * of no table fails it, the reply naming it, with its place in `statements` as `at` and the catalog's words as
+ * `reason`; a refused statement of a table (its `owners`) leaves those tables out, every one found in ONE pass, and the
+ * instance is closed for the next try to boot afresh; the reply names the optional statements refused),
  * `{ id, op: "raw", bytes, at? }` (frontend protocol bytes in, backend bytes out; `at`: the instant the FIRST message
  * runs at, in microseconds since the epoch, `pinnedClock`), `{ id, op: "query", sql }` (rows as
  * objects, for the server's own lookups and the tests), `{ id, op: "close" }`. Every reply carries the id:
@@ -18,7 +20,7 @@ import { citext } from "@electric-sql/pglite/contrib/citext";
 import { instantWallMs, nowMicros } from "../../lib/instant.ts";
 
 type Request =
-  | { id: number; op: "init"; statements: string[]; optional?: string[] }
+  | { id: number; op: "init"; statements: string[]; owners?: string[][]; optional?: string[] }
   | { id: number; op: "raw"; bytes: Uint8Array; at?: number }
   | { id: number; op: "query"; sql: string }
   | { id: number; op: "close" };
@@ -93,30 +95,56 @@ port.on("message", (m: Request) => {
           // citext bundled: a copied citext column is declared as itself (catalog.ts `catalogDdl`)
           const instance = new PGlite({ extensions: { citext } });
           await instance.waitReady;
+          // ONE PASS FINDS EVERY TABLE THE CATALOG REFUSES (issue 1206): the DDL runs in one transaction, each statement
+          // under a savepoint. A refused statement of a table leaves its tables out (no statement they own runs after
+          // it), and the pass goes on. With any left out, the pass is rolled back and the caller tries again without them
+          // (a foreign key to one is a comment then: catalog.ts `catalogDdlOwned`), on an instance booted afresh: the pass
+          // rolled back still took OIDs, and a start of the same tables gives each the OIDs a fresh boot gives
+          const left = new Map<string, { at: number; reason: string }>();
+          await instance.exec("BEGIN");
           for (const [at, statement] of m.statements.entries()) {
+            // past the tables' statements (the roles' grants, the setup) a table left out is the next try's: those are
+            // made from its schema, and a grant on a table left out would fail the start
+            if (left.size > 0 && at >= (m.owners?.length ?? 0)) break;
+            const owners = m.owners?.[at] ?? [];
+            if (owners.some((t) => left.has(t))) continue;
+            await instance.exec("SAVEPOINT mason_ddl");
             try {
               await instance.exec(statement);
+              await instance.exec("RELEASE SAVEPOINT mason_ddl");
             } catch (e) {
-              // the half-made instance is discarded (the start failed, said below with the statement); a close that fails is said too
+              if (owners.length > 0) {
+                await instance.exec("ROLLBACK TO SAVEPOINT mason_ddl");
+                for (const t of owners) left.set(t, { at, reason: errorMessage(e) });
+                continue;
+              }
+              // a statement of no table: the half-made instance is discarded (the start failed, said below with the
+              // statement); a close that fails is said too
               await instance.close().catch((ce: unknown) => console.error(`catalog worker: the catalog did not close cleanly after a refused DDL: ${errorMessage(ce)}`));
-              // which statement, so the caller can leave out the table it belongs to and start again (catalog.ts `#ensureStarted`)
               throw new DdlRefused(`the catalog DDL was refused (${errorMessage(e)}) at:\n${statement}`, at, errorMessage(e), e);
             }
           }
+          if (left.size > 0) {
+            await instance.exec("ROLLBACK");
+            await instance.close();
+            port.postMessage({ id: m.id, ok: true, leftOut: [...left].map(([table, r]) => ({ table, ...r })) });
+            return;
+          }
+          await instance.exec("COMMIT");
           // a statement the catalog may do without (a source's column default or view, catalog.ts `catalogDefaults`,
           // `catalogViews`): each on its own (a multi-statement one is its own implicit transaction: all or none), in
           // passes while one more stands — a view over a view stands once the other does — and the refused ones named in
           // the reply for the log
-          let left = [...(m.optional ?? [])];
+          let rest = [...(m.optional ?? [])];
           let refused: Array<{ statement: string; message: string }> = [];
-          for (let progress = true; progress && left.length > 0;) {
+          for (let progress = true; progress && rest.length > 0;) {
             refused = [];
-            for (const statement of left) {
+            for (const statement of rest) {
               try { await instance.exec(statement); }
               catch (e) { refused.push({ statement, message: errorMessage(e) }); }
             }
-            progress = refused.length < left.length;
-            left = refused.map((r) => r.statement);
+            progress = refused.length < rest.length;
+            rest = refused.map((r) => r.statement);
           }
           db = instance;
           port.postMessage({ id: m.id, ok: true, ...(refused.length > 0 ? { refused } : {}) });
