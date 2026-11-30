@@ -57,7 +57,7 @@ import { shortageOf, shortageWarning, syncedEstimate, type DiskRoom, type DiskSh
 import { notAddedRefusal, PollRefused, type AddedTable, type CopyState, type DiskStatus, type PolledTable, type StreamedAnswer, type StreamStatus } from "../duck/sync.ts";
 import type { StoredFacts } from "../duck/reread.ts";
 import { SyncsByHand, type SyncByHand } from "./sync-by-hand.ts";
-import { agoText, DEFAULT_SYNC, parseSync, syncText, type TableSync } from "../lib/table-sync.ts";
+import { agoText, DEFAULT_SYNC, parseAskedSync, syncText, type AskedSync } from "../lib/table-sync.ts";
 import type { LogBuffer } from "../lib/log-buffer.ts";
 import type { ClientActivity, LedgerRequest, QueryWindow, RequestLedger, UnsupportedSql } from "../duck/requests.ts";
 import { eventLimit, requestFilter, requestFilterText, SLOW_MS, timeOf } from "./request-filter.ts";
@@ -302,8 +302,11 @@ export function runState(ctx: RunContext, copies: readonly CopyState[], stream: 
       columnCount: cols.length,
       // an added table's entry as the sources file says it — `columns:` (null: every column but `exclude:`), `exclude:`,
       // `key:` (null: its primary key) — and the columns every column leaves out of it (`mason add <table>` with no
-      // --columns: the secret-looking ones), so the page's column form ticks what the file says, or says the form cannot
-      ...(entry !== undefined ? { entry: { columns: entry.columns, exclude: entry.exclude, key: entry.key }, everyColumnLeavesOut: everyColumnLeavesOut(t, entry.key) } : {}),
+      // --columns: the secret-looking ones), so the page's column form ticks what the file says, or says the form cannot.
+      // `sync:` is its own as the file writes it (`poll 1h`), or null when it follows the file's for all tables
+      // (`source.sync`): the page's Sync column says which (issue 1217)
+      ...(entry !== undefined ? { entry: { columns: entry.columns, exclude: entry.exclude, key: entry.key, sync: entry.sync == null ? null : syncText(entry.sync) },
+        everyColumnLeavesOut: everyColumnLeavesOut(t, entry.key) } : {}),
       // a table the sync has not reached is waiting for its copy (no copy yet), never "copying 0"
       // a copy in a retired layout (src/duck/sync.ts RETIRED_LAYOUT) serves until it is copied again: done, and said
       copy: c && c.phase !== "waiting" ? { phase: (c.phase === "copied" ? "done" : c.phase === "failed" ? "failed" : "copying") as "copying" | "done" | "failed",
@@ -544,7 +547,7 @@ type Live = (a: { t: SourceTable; columns: readonly string[] }) => Promise<LiveC
  * its own words), nor of one whose sync is replication already (nothing switches), nor by a run that cannot read the
  * checks (a test's: `mason start` holds the file to them).
  */
-async function liveRefusal(ctx: RunContext, at: EditTarget, table: string, columns: readonly string[], key: readonly string[] | null, o: { sync: TableSync; keep: boolean },
+async function liveRefusal(ctx: RunContext, at: EditTarget, table: string, columns: readonly string[], key: readonly string[] | null, o: { sync: AskedSync; keep: boolean },
   live: Live): Promise<Failure | null> {
   if (ctx.liveChecks === undefined) return null;
   const t = ctx.facts().tables.find((x) => x.source === table);
@@ -778,7 +781,7 @@ export function diskRoom(ctx: RunContext, table: string): DiskRoom | { unknown: 
  * ADD A TABLE: the check-and-write every entrance shares (src/cli/source-edit.ts addEntry), against the file on disk and
  * this run's catalog; the caller tells the run the file changed, and the sync starts the copy.
  */
-export function pick(ctx: RunContext, table: string, columns: readonly string[] = ["*"], key: readonly string[] | null = null, o: { sync?: TableSync; keep?: boolean; yes?: boolean } = {},
+export function pick(ctx: RunContext, table: string, columns: readonly string[] = ["*"], key: readonly string[] | null = null, o: { sync?: AskedSync; keep?: boolean; yes?: boolean } = {},
   at: EditTarget = sourceOnDisk(ctx)): PickResult {
   return addEntry(at, catalogOf(ctx), table, columns, key, o);
 }
@@ -1104,8 +1107,8 @@ export function createRunServer(ctx: RunContext): http.Server {
           if (typeof body.table !== "string" || typeof body.picked !== "boolean") throw new Refusal(400, "send { table, picked, columns?, key?, sync?, keep?, yes? }");
           // yes: added even when it likely won't fit on disk (mason add --yes, the page's Add anyway)
           if (body.yes !== undefined && typeof body.yes !== "boolean") throw new Refusal(400, "yes is true or false");
-          // a sync by the sources file's own grammar (src/lib/table-sync.ts), as mason add --sync reads it
-          const sync = body.sync === undefined ? undefined : parseSync(body.sync);
+          // a sync by the one grammar mason add --sync reads too (src/lib/table-sync.ts parseAskedSync): default, or a sync: value
+          const sync = body.sync === undefined ? undefined : parseAskedSync(body.sync);
           if (sync !== undefined && "problem" in sync) throw new Refusal(400, `sync ${JSON.stringify(body.sync)}: ${sync.problem}`);
           if (body.columns !== undefined && !(Array.isArray(body.columns) && body.columns.every((c) => typeof c === "string"))) throw new Refusal(400, "columns is a list of column names, or [\"*\"]");
           if (body.key !== undefined && !(Array.isArray(body.key) && body.key.length > 0 && body.key.every((c) => typeof c === "string"))) throw new Refusal(400, "key is a list of column names");
@@ -1115,8 +1118,10 @@ export function createRunServer(ctx: RunContext): http.Server {
             // the file as it was (its text, read once with the edit): an edit that sets a table to sync: replication the
             // database cannot serve is undone below
             const at = sourceOnDisk(ctx);
-            // a switch to replication: the database's checks read again now, before anything is written
-            const liveRefused = sync?.mode === "replication" ? await liveRefusal(ctx, at, body.table, (body.columns as string[] | undefined) ?? ["*"], (body.key as string[] | undefined) ?? null,
+            // a switch to replication: the database's checks read again now, before anything is written — asked as its
+            // own sync, or as the file's (`default`) where the file's is replication (issue 1217)
+            const intoReplication = sync?.mode === "replication" || (sync?.mode === "default" && effectiveSync(at.parsed, undefined).sync.mode === "replication");
+            const liveRefused = sync !== undefined && intoReplication ? await liveRefusal(ctx, at, body.table, (body.columns as string[] | undefined) ?? ["*"], (body.key as string[] | undefined) ?? null,
               { sync, keep: body.keep === true }, live) : null;
             if (liveRefused !== null) { sendFailure(res, statusOf(liveRefused), liveRefused); return; }
             // the catalog the add is checked against: the shape of the table it wrote is what the add confirms

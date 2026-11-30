@@ -358,6 +358,8 @@ form.syncpick .choice-cost.high { color: var(--warn); }
 form.syncpick .poll-lead { margin: 0 0 var(--space-2); font-size: var(--text-xs); color: var(--muted); }
 form.syncpick .live-slot { margin: var(--space-2) 0; font-size: var(--text-xs); color: var(--muted); }
 form.syncpick .live-no { margin: var(--space-2) 0 var(--space-1); color: var(--fg); font-size: var(--text-sm); }
+/* "Or set this table on its own:" between Same as all tables and the table's own choices (issue 1217) */
+form.syncpick .choice-own { margin: var(--space-2) 0 0; color: var(--fg); font-size: var(--text-sm); }
 ul.checks { list-style: none; margin: 0 0 var(--space-2); padding: 0; font-size: var(--text-xs); }
 ul.checks li.check { margin: var(--space-1) 0; overflow-wrap: anywhere; }
 ul.checks pre.sql { margin: var(--space-1) 0 0; padding: var(--space-1) var(--space-2); background: var(--code-bg); color: var(--code-fg); white-space: pre-wrap; }
@@ -557,6 +559,9 @@ table.catalog th.key { width: 104px; }
 table.catalog th.cols { width: 108px; }
 table.catalog th.sync { width: 132px; }
 table.catalog :is(td.cols, td.sync) .syncnow { max-width: 100%; height: auto; min-height: 20px; line-height: 18px; white-space: normal; text-align: left; vertical-align: top; font-size: var(--text-xs); }
+/* where a table's sync comes from, "(all tables)" or "(this table only)": its own line in the column, beside the words in the note (issue 1217) */
+table.catalog .syncnow .sync-from { color: var(--muted); }
+table.catalog td.sync .syncnow .sync-from { display: block; }
 table.catalog th.last { width: 104px; }
 table.catalog th.size { width: 116px; }   /* "Measuring…" whole (issue 883), as wide as Rows */
 /* the actions' column holds an added table's three — View events, Sync now (in the room of Syncing…) and Remove — whole

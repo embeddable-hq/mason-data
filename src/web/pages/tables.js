@@ -204,7 +204,8 @@ export function renderTableAdded(b, saved = false) {
   const l = addedLines(b);
   const savedSync = saved === true || saved === "sync";
   const name = entryName(b.table);
-  const head = savedSync ? `Saved ${name}'s sync.`
+  // a sync saved as the sync for all tables says so (issue 1217): it changes when that does
+  const head = savedSync ? (b.sync.from === "entry" ? `Saved ${name}'s sync.` : `Saved ${name}'s sync: the same as all tables.`)
     : saved === "columns" ? (b.already ? `Nothing changed: ${name} already syncs ${columnsWords(b)}.` : `Saved ${name}'s columns: ${columnsWords(b)}.`)
     : l.line;
   // after a column form, its sync is as it was: not said again
@@ -422,8 +423,29 @@ export function keptSync(t) {
   return null;
 }
 
-/** `POST /api/pick`'s body for a sync chosen: only its sync, its columns and key kept (`mason add <table> --sync …`). */
+/** `POST /api/pick`'s body for a sync chosen: only its sync, its columns and key kept (`mason add <table> --sync …`).
+ *  `FOLLOW_DEFAULT` takes the table's own `sync:` off, so it follows the sync for all tables (`--sync default`). */
 export const syncBody = (table, sync) => ({ table, picked: true, sync, keep: true });
+/** The Sync choice's "Same as all tables": the value `/api/pick` and `mason add --sync` take for it (src/lib/table-sync.ts
+ *  `FOLLOW_DEFAULT`, issue 1217). */
+export const FOLLOW_DEFAULT = "default";
+
+/**
+ * WHERE AN ADDED TABLE'S SYNC COMES FROM, in the page's words (issue 1217): "all tables" when its entry has no `sync:`
+ * of its own and it follows the sources file's for all tables, "this table only" when it has its own, which stays when
+ * the sync for all tables changes. From `/api/state` `tables[].entry.sync` (its own, or null); null when the run does
+ * not say it (a table not added, or an older run).
+ */
+export function syncFrom(t) {
+  const own = t.entry?.sync;
+  return own === undefined ? null : own === null ? "all tables" : "this table only";
+}
+
+/** A poll's interval in seconds, from its value as the file writes it (`poll 1h` → 3600), or null for no poll. */
+const pollSeconds = (value) => {
+  const m = /^poll (\d+)([smhd])$/.exec(value ?? "");
+  return m ? Number(m[1]) * UNIT[m[2]] : null;
+};
 
 /** What Live keeps on the database, said wherever it can be chosen (issue 840). */
 export const LIVE_SLOT_WORDS = "Live keeps a replication slot on your database. While Mason is not reading it (stopped or down), " +
@@ -457,6 +479,19 @@ export function pollCostLine(p) {
 /** What a choice asks before it is saved, or null: a poll of a big table (its cost on the database), Live with a
  *  warning (each said). `c`: `GET api/tables/<table>/sync`'s answer. */
 export function syncQuestion(c, value) {
+  // "Same as all tables" asks what the sync for all tables would ask, unless the table follows it already
+  if (value === FOLLOW_DEFAULT) {
+    const all = c.default;
+    if (!all || (c.sync !== null && c.sync.from !== "entry")) return null;
+    const seconds = pollSeconds(all.value);
+    if (seconds !== null && c.bigRows) {
+      const lead = pollCostLead(c), line = pollCostLine({ seconds, cost: all.cost });
+      return { lines: lead && line ? [lead, line] : [`${entryName(c.table)} has more than 1,000,000 rows, and each scheduled sync scans it whole on your database.`],
+        ask: `Scan all of ${entryName(c.table)} on your database every ${intervalWords(seconds)}, the same as all tables?`, yes: "Use the sync for all tables" };
+    }
+    const warned = all.value === "replication" ? c.live.checks.filter((x) => x.state === "warn") : [];
+    return warned.length ? { lines: warned.map((x) => `${x.name}: ${x.detail}`), ask: `Keep ${entryName(c.table)} up to date by logical replication, the same as all tables, with ${warned.length === 1 ? "this warning" : "these warnings"}?`, yes: "Use the sync for all tables" } : null;
+  }
   const poll = c.polls.find((p) => p.sync === value);
   if (poll && c.bigRows) {
     const lead = pollCostLead(c), line = pollCostLine(poll);
@@ -473,7 +508,8 @@ const checkLine = (x) => `<li class="check">${status(CHECK_WORDS[x.state][0], CH
   `${x.sql ? `<pre class="sql"><code>${esc(x.sql)}</code></pre>` : ""}</li>`;
 
 /**
- * A TABLE'S SYNC CHOICE (a dialog beside its sync, `pop`): Off, a poll at each preset — each saying it scans the whole
+ * A TABLE'S SYNC CHOICE (a dialog beside its sync, `pop`): first Same as all tables (issue 1217: the sync the table
+ * follows with no `sync:` of its own, `c.default`, saved as `FOLLOW_DEFAULT`), then, set on its own, Off, a poll at each preset — each saying it scans the whole
  * table at that interval, a big table's its cost —, or Live (replication), chosen only when `live.allowed` (every check
  * passes), else shown disabled with each failing check in the server's words and the SQL that fixes it; what Live keeps
  * on the database said plainly. `c`: the answer of `GET api/tables/<table>/sync` ({ table, failure } when refused, null
@@ -493,11 +529,27 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
       `<p class="pop-actions">${sendButton(q.yes, "Saving…", { saveSync: t.table, sync: ask }, "primary small", { busy: saving })} ${button("Back", { backSync: "" }, "small", { disabled: saving })} ${cancel}</p>`;
   }
   const now = c.sync?.value ?? "off";
-  // the one ticked: what the person ticked (`picked`, kept by the page across a rewrite), else its sync now
-  const ticked = picked ?? now;
+  // THE SYNC FOR ALL TABLES (issue 1217): "Same as all tables" is the current choice while the table has no sync: of its
+  // own, and each other choice only while it is the table's own (Off then means off for this table, whatever the sync
+  // for all tables is). An older run says no `default`: no such choice, and the current one is its sync now
+  const all = c.default ?? null;
+  const current = all !== null && c.sync?.from !== "entry" ? FOLLOW_DEFAULT : now;
+  // the one ticked: what the person ticked (`picked`, kept by the page across a rewrite), else the current one
+  const ticked = picked ?? current;
   const radio = (value, label, what, { disabled = false, extra = "" } = {}) =>
     `<label class="choice${disabled ? " disabled" : ""}"><input type="radio" name="sync" value="${esc(value)}"${value === ticked ? " checked" : ""}${disabled ? " disabled" : ""}> ` +
-    `<span class="choice-body"><span><span class="choice-label">${esc(label)}</span>${value === now ? ` <span class="dim">(current)</span>` : ""}</span><span class="choice-what">${esc(what)}</span>${extra}</span></label>`;
+    `<span class="choice-body"><span><span class="choice-label">${esc(label)}</span>${value === current ? ` <span class="dim">(current)</span>` : ""}</span><span class="choice-what">${esc(what)}</span>${extra}</span></label>`;
+  // Same as all tables, greyed out when the sync for all tables is Live and this table cannot be kept Live, with why
+  const refusedLive = c.live.checks.filter((x) => x.state === "refused");
+  const sameBlocked = all !== null && all.value === "replication" && !c.live.allowed && current !== FOLLOW_DEFAULT;
+  const allSeconds = all === null ? null : pollSeconds(all.value);
+  const allCost = all !== null && allSeconds !== null ? pollCostLine({ seconds: allSeconds, cost: all.cost }) : null;
+  const same = all === null ? "" : radio(FOLLOW_DEFAULT, `Same as all tables (now: ${syncWords(all.value)})`,
+    "Follows the sync set for all tables at the top of the sources file. When that changes, this table changes with it.",
+    { disabled: sameBlocked,
+      extra: sameBlocked ? `<span class="choice-cost high">${esc(`Not available: the sync for all tables is Live, and ${name} can't be kept Live (${refusedLive.map((x) => x.name).join(", ")}). The checks below say why.`)}</span>`
+        : allCost ? `<span class="choice-cost${all.cost.busyPercent >= 10 ? " high" : ""}">${esc(allCost)}</span>` : "" });
+  const own = all === null ? "" : `<p class="choice-own">Or set this table on its own:</p>`;
   // a big table's cost: what every interval shares once, over the choices; each interval's own share under it
   const lead = pollCostLead(c);
   const polls = c.polls.map((p) => {
@@ -506,7 +558,7 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
       { extra: line ? `<span class="choice-cost${p.cost.busyPercent >= 10 ? " high" : ""}">${esc(line)}</span>` : "" });
   });
   // its sync now, written in the sources file at an interval the page does not offer: kept as a choice of its own
-  const other = now.startsWith("poll ") && !c.polls.some((p) => p.sync === now)
+  const other = current === now && now.startsWith("poll ") && !c.polls.some((p) => p.sync === now)
     ? [radio(now, syncWords(now), "Scans the whole table on your database at the interval set in the sources file.")] : [];
   const refused = c.live.checks.filter((x) => x.state === "refused"), warned = c.live.checks.filter((x) => x.state === "warn"), passed = c.live.checks.filter((x) => x.state === "ok");
   const live = radio("replication", "Live (replication)", "Changes stream from your database's change log. No scans.", { disabled: !c.live.allowed });
@@ -516,7 +568,7 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
   return `<form class="pick syncpick" data-sync-form="${esc(t.table)}" autocomplete="off">` +
     `<fieldset><legend>How Mason keeps ${esc(name)} up to date after its first sync</legend>` +
     (lead ? `<p class="note poll-lead">${esc(lead)}</p>` : "") +
-    `<div class="radios">${radio("off", "Off", "Synced once. After that, only when you press Sync now.") + [...polls, ...other].join("") + live}</div>` +
+    `<div class="radios">${same + own + radio("off", "Off", "Synced once. After that, only when you press Sync now.") + [...polls, ...other].join("") + live}</div>` +
     `<p class="note live-slot">${esc(LIVE_SLOT_WORDS)}</p>${checks}</fieldset>` +
     `${sendButton("Save", "Saving…", {}, "primary small", { busy: saving, submit: true })} ${cancel}</form>`;
 }
@@ -681,12 +733,15 @@ export function renderTables(s, ui = {}) {
     // the column the header says Sync, so the words alone ("Off"); in the note, where the column gave way, "Sync: Off"
     const keptNow = keptSync(t);
     const syncText = keptNow === null ? null : syncWords(keptNow);
+    // where it comes from (issue 1217): "(all tables)" or "(this table only)", on a line of its own in the column
+    const from = syncText === null ? null : syncFrom(t);
     const syncCtl = (inNote) => {
       // read-only, a sync the run does not say is not shown: there is no button to label
       if (!t.added || adding_ || (readOnly !== null && syncText === null)) return "";
       const words = inNote ? (syncText === null ? "Sync…" : `Sync: ${syncText}`) : syncText ?? "Choose…";
-      return readOnly !== null ? `<span class="syncnow dim" title="${esc(readOnly)}">${esc(words)}</span>`
-        : `<button type="button" class="small link syncnow" id="${esc(inNote ? syncNoteId(t.table) : syncId(t.table))}" data-choose-sync="${esc(t.table)}"${syncOpen === t.table ? ` aria-expanded="true"` : ""} title="${esc(`Choose how Mason keeps ${name} current`)}">${esc(words)}</button>`;
+      const label = `${esc(words)}${from === null ? "" : ` <span class="sync-from">(${esc(from)})</span>`}`;
+      return readOnly !== null ? `<span class="syncnow dim" title="${esc(readOnly)}">${label}</span>`
+        : `<button type="button" class="small link syncnow" id="${esc(inNote ? syncNoteId(t.table) : syncId(t.table))}" data-choose-sync="${esc(t.table)}"${syncOpen === t.table ? ` aria-expanded="true"` : ""} title="${esc(`Choose how Mason keeps ${name} current`)}">${label}</button>`;
     };
     // ITS COLUMNS, in its Columns column: which it syncs in a few words (`columnsSummary`), the button that opens its
     // column form where the page may edit the sources file; read-only, the words alone

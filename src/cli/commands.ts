@@ -45,7 +45,7 @@ import type { ShareEnded, ShareState } from "./share-run.ts";
 import { DEFAULT_REQUEST_LIMIT, eventLimit, MAX_SEARCH, SLOW_MS, requestFilter, requestFilterParams, type FilterKey } from "./request-filter.ts";
 import { countsText } from "../duck/stream.ts";
 import { syncedDataBytes } from "../duck/file-bytes.ts";
-import { agoText, BIG_TABLE_ROWS, parseDuration, parseSync, syncText, type TableSync } from "../lib/table-sync.ts";
+import { agoText, askedText, BIG_TABLE_ROWS, parseAskedSync, parseDuration, type AskedSync } from "../lib/table-sync.ts";
 import { didYouMean } from "../lib/did-you-mean.ts";
 
 const out = (m: string): void => { process.stdout.write(`${m}\n`); };
@@ -66,8 +66,10 @@ export interface TableState extends Omit<CatalogTable, "columns"> {
    *  it was added anyway with; absent otherwise */
   diskShort?: DiskShortage;
   /** an added table's entry as the sources file says it: `columns:` (null: every column but `exclude:`), `exclude:`, `key:`
-   *  (null: its primary key); absent for a table not added, and from a run before it was said */
-  entry?: { columns: string[] | null; exclude: string[]; key: string[] | null };
+   *  (null: its primary key), `sync:` (its own as the file writes it, `poll 1h`; null: it follows the file's for all
+   *  tables, `source.sync`; absent from a run before it was said, issue 1217); absent for a table not added, and from a
+   *  run before it was said */
+  entry?: { columns: string[] | null; exclude: string[]; key: string[] | null; sync?: string | null };
   /** an added table's columns that every column leaves out (`mason add <table>` with no --columns: the secret-looking
    *  ones, sources.ts everyColumnLeavesOut); absent with `entry` */
   everyColumnLeavesOut?: string[];
@@ -562,7 +564,8 @@ const STATUS_USAGE = `usage: mason status [--json]
     (disk_short), neededBytes, freeBytes, reserveBytes (kept for queries that spill to disk), pendingBytes (what the
     first syncs under way need), estimated (true: the catalog's estimate, as it was added anyway; false: its first
     sync stopped part way, measured) }; absent otherwise), key, added, columnCount (how many columns the table has), entry (an added table's entry as the sources file
-    says it: { columns (null: every column but exclude), exclude, key (null: its primary key) }), everyColumnLeavesOut
+    says it: { columns (null: every column but exclude), exclude, key (null: its primary key), sync (its own sync:, or
+    null: it follows the file's for all tables) }), everyColumnLeavesOut
     (an added table's columns that mason add <table> with no --columns leaves out: they look like secrets),
     columnsPending (its columns changed on the database: the columns its next whole read syncs; absent otherwise),
     addedColumns, copy, error (addedColumns: the columns its synced data holds now; error: why its sync failed: its first sync, or the poll, catch-up, stream or
@@ -1357,14 +1360,16 @@ const ADD_USAGE = `usage: mason add <table>… [--columns <column>,…] [--inclu
     mason add users --include password_hash             every column, and one that looks like a secret
     mason add event_log --key tenant_id,id              a table with no primary key, keyed by those columns
     mason add orders --sync "poll 30s"                  polled every 30 seconds:  orders: { sync: poll 30s }
+    mason add orders --sync default                     its own sync: taken off:  the file's, for all tables
 
   --columns <a,b,…>   only these columns (one table at a time: the list is that table's); a list flag takes a comma
                       list or the flag repeated, the same: --columns id,status is --columns id --columns status
   --include <a,b,…>   these columns as well as every other one — a column that looks like a secret, named on purpose
   --key <a,b,…>       for a table with no primary key: the columns that tell its rows apart, which it is keyed by (one
                       table at a time; polled or off: logical replication cannot apply a change by them)
-  --sync <sync>       how it is kept current after its first sync, written on its entry: off, "poll 30s" or replication
-  --yes               add it even when it likely won't fit on disk
+  --sync <sync>       how it is kept current after its first sync, written on its entry: off, "poll 30s" or replication;
+                      or default, which takes its own sync: off its entry, so it follows the file's sync: for all tables
+  --yes              add it even when it likely won't fit on disk
   --json              as data: its shape is at the end
 
   A table is its name (orders) or schema.table (billing.invoices). Its primary key is always synced. The rest of the
@@ -1373,7 +1378,9 @@ const ADD_USAGE = `usage: mason add <table>… [--columns <column>,…] [--inclu
   After its first sync, a table is kept current as the file's sync: says — at the top for every table (mason init
   writes sync: off: read again only by mason sync <table>), or on its own entry. --sync writes the table's own:
   off, poll <interval> (poll 5s, poll 5m, poll 1h; 1s to 24h), or replication (the database's change log, through
-  the project's slot). On a table already added, --sync alone changes its sync: line and nothing else; its synced data is
+  the project's slot). A table's own sync: stays when the file's top sync: changes. --sync default takes it off, so the
+  table follows the file's again (refused when that is replication and the table cannot be replicated). On a table
+  already added, --sync alone changes its sync: line and nothing else; its synced data is
   kept and caught up by one poll. Without --sync a new entry follows the file's — but a table of more than
   ${BIG_TABLE_ROWS.toLocaleString("en-US")} rows under a file that polls is written sync: off and said, since each poll scans a table whole on your
   database, and a table replication cannot keep (no primary key: --key; REPLICA IDENTITY NOTHING) under a file whose
@@ -1404,7 +1411,8 @@ const ADD_USAGE = `usage: mason add <table>… [--columns <column>,…] [--inclu
 
   The --json answer: { added: [{ table, entry, columns (null: every one), exclude, key, addedKey (key columns
     added to --columns), skippedSecrets, already (the file said so already), sync: { value (off, poll
-    30s), from (entry: its own sync:, file: the file's, default: off, as the file writes none) },
+    30s), from (entry: its own sync:, file: the file's, default: off, as the file writes none; after --sync
+    default, file or default) },
     bigOff (it is over ${BIG_TABLE_ROWS.toLocaleString("en-US")} rows and its entry was written sync: off), notReplicated (why
     its entry was written sync: poll 5m under a file whose sync: is replication, or null), pollCost (an estimate of
     what a frequent poll of a big table costs your database, or null), disk (whether its sync fits on disk:
@@ -1436,10 +1444,11 @@ export function addAnywayLine(tables: readonly string[], argv: readonly string[]
   return ["mason add", ...tables.map(tableArg), ...flags.map((a) => /[\s"'$`\\]/.test(a) ? JSON.stringify(a) : a), "--yes"].join(" ");
 }
 
-/** `--sync`, read by the sources file's own grammar (src/lib/table-sync.ts parseSync): a sync, or the usage's problem */
-export function addSync(v: string | undefined): TableSync | undefined | string {
+/** `--sync`, read by the one grammar `/api/pick` reads too (src/lib/table-sync.ts parseAskedSync): a sync, `default`
+ *  (the table's own `sync:` taken off), or the usage's problem */
+export function addSync(v: string | undefined): AskedSync | undefined | string {
   if (v === undefined) return undefined;
-  const s = parseSync(v);
+  const s = parseAskedSync(v);
   return "problem" in s ? `--sync ${JSON.stringify(v)}: ${s.problem}` : s;
 }
 
@@ -1496,7 +1505,7 @@ export async function add(argv: string[]): Promise<number> {
       // a large catalog's read outlasts one request: a person is told it goes on, a line each time the run says so
       const { state: s, read } = await readStateRead(run, { fresh: true, ...(json ? {} : { progress: (said: string) => err(styleErr().dim(`  ${said} …`)) }) });
       return addTables({ tables: s.tables, file: s.source.file ?? null,
-        pick: (table, columns, key) => viaRun<PickResult>(run, "/api/pick", { table, picked: true, columns, ...(key ? { key } : {}), ...(sync ? { sync: syncText(sync) } : {}), keep, ...(yes ? { yes } : {}) }, read),
+        pick: (table, columns, key) => viaRun<PickResult>(run, "/api/pick", { table, picked: true, columns, ...(key ? { key } : {}), ...(sync ? { sync: askedText(sync) } : {}), keep, ...(yes ? { yes } : {}) }, read),
         anyway,
         // --sync alone on tables already added: no copy starts (each is caught up by one poll), so wait has nothing to wait for
         next: (n, wereAdded) => keep && wereAdded === n

@@ -1,6 +1,7 @@
 /**
  * A TABLE'S SYNC, AS THE WEB PAGE OFFERS TO CHOOSE IT (issue 840; `GET /api/tables/<table>/sync`, src/cli/run-server.ts):
- * Off, a poll at one of `POLL_PRESETS`, or Live — `sync: replication` — offered only where it can work. The choice is
+ * Same as all tables (the file's top `sync:`, `default`; saved as `sync: "default"`, which takes the entry's own off:
+ * issue 1217), or on its own Off, a poll at one of `POLL_PRESETS`, or Live — `sync: replication` — offered only where it can work. The choice is
  * saved by `POST /api/pick` `{ table, picked: true, sync, keep: true }` (`mason add <table> --sync …`), the one writer of
  * the sources file; this module only says what each choice would mean:
  *
@@ -43,6 +44,11 @@ export interface SyncChoice {
   table: string;
   /** its sync now, as the sources file says it (`effectiveSync`), or null for a table not added */
   sync: { value: string; from: "entry" | "file" | "default" } | null;
+  /** THE SYNC FOR ALL TABLES (issue 1217): the file's top `sync:`, else `off` (`from: "default"`) — what the table
+   *  follows with no `sync:` of its own, which the page offers as "Same as all tables" (saved as `sync: "default"`,
+   *  `mason add <table> --sync default`). `cost`: a poll's cost on this table, for a table over BIG_TABLE_ROWS, as
+   *  `polls[].cost`; null otherwise */
+  default: { value: string; from: "file" | "default"; cost: PollLoad | null };
   /** the catalog's row estimate, or null */
   rows: number | null;
   /** each poll offered: its sync as the file writes it, its interval, and what it costs the database (`PollLoad`) — for
@@ -123,6 +129,10 @@ export function syncChoice(t: SourceTable, file: SourceFile | null, measured: Po
     return { sync: syncText(s), seconds: s.seconds, cost: bigRows ? pollLoad(t, s, measured) : null };
   });
   const checks = [...tableLiveChecks(t), ...database];
-  return { table: t.source, sync: now === null ? null : { value: syncText(now.sync), from: now.from }, rows: t.rows, polls, bigRows,
+  // the file's for all tables, as the table would follow it with no sync: of its own
+  const all = effectiveSync(file ?? { sync: null }, undefined);
+  const allCost = bigRows && all.sync.mode === "poll" ? pollLoad(t, all.sync, measured) : null;
+  return { table: t.source, sync: now === null ? null : { value: syncText(now.sync), from: now.from },
+    default: { value: syncText(all.sync), from: all.from === "file" ? "file" : "default", cost: allCost }, rows: t.rows, polls, bigRows,
     live: { allowed: checks.every((c) => c.state !== "refused"), checks } };
 }

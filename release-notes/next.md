@@ -1,5 +1,17 @@
 The next release's notes, gathered here until its `v<version>.md` is written: a `v*.md` file is itself the release.
 
+## What changes
+
+- **The web page can put a table back on the sync set for all tables.** A table's Sync choice on the Tables page now
+  starts with "Same as all tables", which says what that sync is now. Choose it to make the table follow the sync at
+  the top of your sources file again. The other choices set the table on its own. A table set to Off on its own stays
+  off when the sync for all tables changes. If the sync for all tables is Live and a table can't be kept Live, "Same as
+  all tables" is greyed out with the reason.
+- **The Tables list says where each table's sync comes from**, under its sync: "(all tables)" or "(this table only)".
+- **`mason add <table> --sync default` does the same from the command line.** It takes the table's own `sync:` line
+  off its entry, so the table follows the file's `sync:`. If that changes how the table syncs, its synced data is kept
+  and caught up by one poll, as with any change of `sync:`.
+
 ## What was wrong and is now right
 
 - **On a Postgres 19 source, a query that compared a `pg_lsn` column with a value gave wrong answers.** Postgres 19

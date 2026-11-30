@@ -149,11 +149,21 @@ followed close it. The icons are Lucide's (ISC), vendored whole under `src/web/v
   (below). A table added from that list keeps its row there until the lists are laid out again, and its columns and
   its sync are buttons in the line under it.
 - **Tables**, an added table's **sync**, in its Sync column (`Off`, `Every 5 minutes`, `Live (replication)`, as the run
-  keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way): a button that opens
-  its **Sync choice**, a
+  keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way), with where it comes
+  from on a line under it: `(all tables)` when its entry has no `sync:` of its own and it follows the sources file's
+  top `sync:`, `(this table only)` when it has its own (`/api/state` `tables[].entry.sync`, null for none; issue 1217).
+  The words are a button that opens its **Sync choice**, a
   dialog beside it that reads `GET /api/tables/<table>/sync` once, as it opens (never on a timer: it opens a connection
   to the database), and saves with `POST /api/pick` `{ table, picked: true, sync, keep: true }`, as `mason add <table>
   --sync …` does, writing the entry's `sync:` line alone:
+  - **Same as all tables (now: …)**, first: the table follows the sync for all tables (the file's top `sync:`, else
+    Off). Saving it sends `sync: "default"` (`mason add <table> --sync default`), which takes the entry's own `sync:`
+    off. It is the current choice whenever the table has no `sync:` of its own. When the sync for all tables is Live
+    and this table fails a Live check, it is shown disabled with the checks it fails, unless it is the current choice
+    already. For a big table under a polling
+    default it shows that poll's cost and asks before saving, as a poll does. A line under it, "Or set this table on
+    its own:", leads the choices below, each of which sets this table alone: Off then means off for this table,
+    whatever the sync for all tables is, and each is the current choice only while it is the table's own.
   - **Off**, the default: synced once, then only by Sync now. Nothing turns on load on the database unless chosen.
   - **Every 5 minutes, 15 minutes, hour or day** (presets only), each saying it scans the whole table on the database at
     that interval. For a table over 1,000,000 rows, what every interval shares is said once over the choices: the
@@ -872,8 +882,8 @@ reads:
   `added`, `reason` (why `mason add` without a key cannot add it: no primary key, with the `--key` to name; null for a
   table that can be added and for one added), `addedColumns` and `copyKey` (what its entry syncs, and the key it names;
   null when not added), `columnCount` (how many columns the table has), an added table's `entry` (its entry as the
-  sources file says it: `{ columns, exclude, key }`, `columns` null for every column but `exclude`, `key` null for its
-  primary key) and `everyColumnLeavesOut` (the columns `mason add <table>` with no `--columns` leaves out: they look
+  sources file says it: `{ columns, exclude, key, sync }`, `columns` null for every column but `exclude`, `key` null for its
+  primary key, `sync` its own `sync:` as the file writes it, or null when it follows the file's for all tables) and `everyColumnLeavesOut` (the columns `mason add <table>` with no `--columns` leaves out: they look
   like secrets), `copy` (its first sync, below, or null) and `error`. A table not added has `estimateBytes`: about
   how many bytes its synced data would take on disk, every column, estimated from the catalog when the run read it
   (null for a table added). An added table short of disk has `diskShort`: `{ code: "disk_short", neededBytes,
@@ -919,7 +929,9 @@ for a foreign key, else null). A table the catalog lacks is `404` `not_found`. A
 
 **One table's Sync choice: `GET /api/tables/<table>/sync`** (the Tables page's, read when the choice opens; never part of
 the polled `/api/state`), with `<table>` URL-encoded. The answer has `table`; `sync`, its sync now as the sources file
-says it (`{ value, from }`, `from` `entry`, `file` or `default`), or null for a table not added; `rows`; `bigRows` (over
+says it (`{ value, from }`, `from` `entry`, `file` or `default`), or null for a table not added; `default`, the sync for
+all tables (`{ value, from, cost }`: the file's top `sync:`, `from` `file`, else `off`, `from` `default`; `cost` as a
+poll's below, for a big table under a polling default, else null); `rows`; `bigRows` (over
 1,000,000 rows: the page asks before saving a poll); `polls`, the polls offered (`{ sync, seconds, cost }`: `poll 5m`,
 `poll 15m`, `poll 1h`, `poll 1d`, `cost` the estimate for a big table, else null: `{ rows, scanSeconds, everySeconds,
 busyPercent, basis: measured | first-sync | assumed, rowsPerSecond }`); and `live`: `allowed` (no check
@@ -937,7 +949,8 @@ address. A table the catalog lacks is `404` `not_found`.
 
 - `columns`: the columns to sync (the key is always added), or `["*"]` for every one (the default);
 - `key`: for a table with no primary key, the NOT NULL columns of a unique index;
-- `sync`: `off`, `poll <interval>` or `replication`, in the sources file's grammar;
+- `sync`: `off`, `poll <interval>` or `replication`, in the sources file's grammar, or `default`, which takes the
+  entry's own `sync:` off so the table follows the file's (`mason add --sync default`);
 - `keep: true` changes only the `sync:` of a table already added; its columns and its `key` stay as they are;
 - `yes: true` adds it even when it likely won't fit on disk (`mason add --yes`, the page's Add anyway).
 

@@ -765,6 +765,60 @@ test("mason add's sync: --sync writes the entry's sync: alone, comments kept; a 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("mason add --sync default takes a table's own sync: off, so it follows the file's as that changes; Off on its own stays when the file's changes; refused where the file's is replication and the table cannot be (issue 1217)", async () => {
+  const E = await import("../src/cli/source-edit.ts" as string) as typeof import("../src/cli/source-edit.ts");
+  const T = await import("../src/lib/table-sync.ts" as string) as Record<string, unknown>;
+  const asked = T.parseAskedSync as ((v: unknown) => { mode: string } | { problem: string }) | undefined;
+  assert.equal(typeof asked, "function", "src/lib/table-sync.ts exports parseAskedSync: one grammar for mason add --sync and /api/pick");
+  const DEFAULT = asked!("default") as { mode: "default" };
+  assert.deepEqual(DEFAULT, { mode: "default" });
+  assert.deepEqual(asked!(" poll 1h "), { mode: "poll", every: "1h", seconds: 3600 }, "a sync: value reads as the file reads it");
+  assert.match((asked!("sometimes") as { problem: string }).problem, /: write default \(the file's, for all tables\), off, poll <interval>/, "a wrong one names default among the forms");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mason-add-default-"));
+  const folder = path.join(root, "mason");
+  fs.mkdirSync(path.join(folder, "sources"), { recursive: true });
+  const file = path.join(folder, "sources", "app.yml");
+  const db = { tables: [...CATALOG, table({ table: "audit", replicaIdentity: "n" })], database: "shop" };
+  const edit = (text: string) => { fs.writeFileSync(file, text); return E.sourceToEdit(folder, root, () => S.readSource(folder, root, {})); };
+  const followed = (name: string) => { const f = S.readSource(folder, root, {}) as Sources.SourceFile; return S.effectiveSync(f, f.tables.find((e) => e.name === name)); };
+  const text = "kind: postgres\nurl: postgres://me@localhost/shop\nsync: poll 1h   # every table\ntables:   # synced\n  customers:\n    sync: off   # not this one\n  orders:\n    columns: [id, status]   # not the payload\n    sync: poll 5m\n";
+  try {
+    // SAME AS ALL TABLES: the entry's own sync: line taken off, every other byte kept (its comment too, on a line of its
+    // own: an edit never loses one); the table follows the file's
+    const c = E.addEntry(edit(text), db, "public.customers", ["*"], null, { sync: DEFAULT, keep: true });
+    assert.equal(fs.readFileSync(file, "utf8"), text.replace("  customers:\n    sync: off   # not this one\n", "  customers: {}\n    # not this one\n"));
+    assert.deepEqual([c.sync, c.already], [{ value: "poll 1h", from: "file" }, false]);
+    const o = E.addEntry(edit(fs.readFileSync(file, "utf8")), db, "public.orders", ["*"], null, { sync: DEFAULT, keep: true });
+    assert.ok(fs.readFileSync(file, "utf8").endsWith("  orders:\n    columns: [id, status]   # not the payload\n"), fs.readFileSync(file, "utf8"));
+    assert.deepEqual([o.columns, o.sync], [["id", "status"], { value: "poll 1h", from: "file" }], "its columns kept");
+    // asked again: nothing written
+    assert.equal(E.addEntry(edit(fs.readFileSync(file, "utf8")), db, "public.orders", ["*"], null, { sync: DEFAULT, keep: true }).already, true);
+    // the file's sync: changed: the table follows it; with none written, off
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("sync: poll 1h", "sync: poll 15m"));
+    assert.deepEqual(followed("customers"), { sync: { mode: "poll", every: "15m", seconds: 900 }, from: "file" });
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("sync: poll 15m   # every table\n", ""));
+    assert.deepEqual(followed("customers"), { sync: { mode: "off" }, from: "default" });
+    // OFF PINS THE TABLE: written on its entry, it stays off whatever the file's sync: becomes
+    const pinned = E.addEntry(edit(text.replace("  customers:\n    sync: off   # not this one\n", "  customers: {}\n")), db, "public.customers", ["*"], null, { sync: { mode: "off" }, keep: true });
+    assert.deepEqual(pinned.sync, { value: "off", from: "entry" });
+    assert.match(fs.readFileSync(file, "utf8"), /\n {2}customers:\n {4}sync: off\n/);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("sync: poll 1h", "sync: poll 5m"));
+    assert.deepEqual(followed("customers"), { sync: { mode: "off" }, from: "entry" }, "off for this table, whatever the file's sync: is");
+    // A NEW TABLE with --sync default: no sync: of its own, even one a polling file would write off for its size
+    const inv = E.addEntry(edit(text), { ...db, tables: [...db.tables.filter((t) => t.table !== "invoices"), { ...invoices, rows: 22_000_000 }] }, "billing.invoices", ["*"], null, { sync: DEFAULT });
+    assert.deepEqual([inv.sync, inv.bigOff], [{ value: "poll 1h", from: "file" }, false]);
+    assert.ok(fs.readFileSync(file, "utf8").endsWith("  billing.invoices: {}\n"));
+    // UNDER A FILE WHOSE sync: IS REPLICATION, a table it cannot replicate cannot follow it: refused with the line that
+    // polls it, nothing written
+    const repl = "kind: postgres\nurl: postgres://me@localhost/shop\nsync: replication\ntables:\n  audit:\n    sync: poll 5m\n";
+    const said = (f: () => unknown): string => { try { f(); } catch (e) { return (e as Error).message; } return "taken"; };
+    assert.equal(said(() => E.addEntry(edit(repl), db, "public.audit", ["*"], null, { sync: DEFAULT, keep: true })),
+      "public.audit cannot be kept current by logical replication, the sync the sources file sets for all tables: it has REPLICA IDENTITY NOTHING, and a publication carrying it " +
+      "would make your app's own UPDATEs and DELETEs on it fail — mason add audit --sync \"poll 5m\" polls it instead");
+    assert.equal(fs.readFileSync(file, "utf8"), repl, "nothing written");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("mason tables' entry for each table is mason add's, decided in one place: its sync under the file's default, a refusal as its reason, an added one's as the file says it (issue 794)", async () => {
   const E = await import("../src/cli/source-edit.ts" as string) as typeof import("../src/cli/source-edit.ts");
   const { parse } = await import("yaml");

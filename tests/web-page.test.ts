@@ -3268,7 +3268,7 @@ test("Tables: each added table's state, rows, last sync and its age, how long it
   assert.match(text, /public\.customers Synced 100% 1,200 key id All columns Choose… 30 s ago took 0\.4 s 512\.0 KiB View events Sync now Remove /);
   assert.match(text, /public\.orders Failed 100% ~2,000,000 rows key id All columns Choose… 65 min ago took 63 s View events Sync now Remove All columns Sync… poll: connection reset the whole error poll: connection reset the sync tries it again in 5 s /);
   // a copy served but not kept current: its amber bar, and the words mason status prints after it, under the row
-  assert.match(text, /public\.events Synced 100% 30,000,000 key id All columns Off 2 min ago took 13 min 3\.0 GiB View events Sync now Remove All columns Sync: Off Not added \(1\) Table State Rows Key Last sync Size public\.audit /, "a table whose sync is off is synced, its age its Last sync");
+  assert.match(text, /public\.events Synced 100% 30,000,000 key id All columns Off \(all tables\) 2 min ago took 13 min 3\.0 GiB View events Sync now Remove All columns Sync: Off \(all tables\) Not added \(1\) Table State Rows Key Last sync Size public\.audit /, "a table whose sync is off is synced, its age its Last sync");
   assert.match(text, /public\.audit Not added ~50 rows key id Add Columns… /, "a table not added has no sync, and is in the Not added list");
   assert.equal([...html.matchAll(/<table /g)].length, 2);
   // the last sync is an age, its UTC time in a title; rows, age, span and size are mono and right-aligned
@@ -3371,7 +3371,7 @@ test("Tables: what a sync did is said as mason sync says it, beside its Sync; a 
   run.answers.set("GET api/state", answer(withSync({ ...started, state: "synced", endedAt: "2026-10-27T09:05:31.000Z", answer: answered })));
   await app.poll();
   // the button says it in its own room, and what the sync did is said beside it, as mason sync prints it
-  assert.match(textOf(app.view().tables!), /public\.events Synced .* Synced ✓ Remove All columns Sync: Off Not added \(1\) Table State Rows Key Last sync Size public\.audit /);
+  assert.match(textOf(app.view().tables!), /public\.events Synced .* Synced ✓ Remove All columns Sync: Off \(all tables\) Not added \(1\) Table State Rows Key Last sync Size public\.audit /);
   assert.match(app.view().tables!, /<button type="button" class="small" data-sync-table="public\.events" data-room="Syncing…">Synced ✓<\/button>/);
   assert.equal(textOf(popOf(app.view().tables!, "act-tables-public.events")), "Synced public.events: 34 added, ~1,200 updated, 5 deleted. public.events 34 added, ~1,200 updated, 5 deleted, 30,001,229 rows now · 8.5 s public.events's sync is off, so it stays as it is now until you press Sync now again. Dismiss");
   app.dismissSynced();
@@ -6517,11 +6517,12 @@ test("Tables: an added table's columns and its sync are columns of the list, Col
   assert.match(note, /<span class="fold f-cols"><button type="button" class="small link syncnow" id="columns-note-tables-public\.customers" data-choose="public\.customers"[^>]*>All columns<\/button><\/span><span class="fold f-sync"><button type="button" class="small link syncnow" id="sync-note-tables-public\.customers" data-choose-sync="public\.customers"[^>]*>Sync…<\/button><\/span>/);
   assert.equal([...note.replace(/<span class="fold f-(cols|sync)">.*?<\/span>/g, "").matchAll(/syncnow/g)].length, 0, "no control in the note but in a fold");
   assert.deepEqual([...note.matchAll(/class="fold f-(\w+)"/g)].map((m) => m[1]), ["rows", "key", "cols", "sync"], "the folds in the columns' order");
-  // a sync the run keeps: its words in the column ("Off"), "Sync: Off" in the note, where no header says Sync
+  // a sync the run keeps: its words in the column ("Off"), "Sync: Off" in the note, where no header says Sync — each with
+  // where it comes from (issue 1217): customers' entry has no sync: of its own, so it follows the one for all tables
   const off = (CATALOG_STATE.tables as unknown as Array<Record<string, unknown>>).map((t) => t.table === "public.customers" ? { ...t, kept: { by: "poll", sync: { mode: "off" }, syncedAt: null, nextAt: null } } : t);
   const offRow = rowOf(renderTables({ ...CATALOG_STATE, tables: off }), "public.customers");
-  assert.match(cellOf(offRow, "sync"), />Off<\/button>$/);
-  assert.match(noteOf(offRow), /id="sync-note-tables-public\.customers"[^>]*>Sync: Off<\/button>/);
+  assert.match(cellOf(offRow, "sync"), />Off <span class="sync-from">\(all tables\)<\/span><\/button>$/);
+  assert.match(noteOf(offRow), /id="sync-note-tables-public\.customers"[^>]*>Sync: Off <span class="sync-from">\(all tables\)<\/span><\/button>/);
   // the note keeps the long words: the progress, the error, the stream (held by the tests of each); a row whose note then
   // says nothing but its folds is still written
   assert.ok(!/what-copy|class="err"|class="stream/.test(note), "customers is synced: nothing long to say");
@@ -6552,8 +6553,8 @@ test("Tables: an added table's columns and its sync are columns of the list, Col
   assert.match(noteOf(ro), /<span class="fold f-cols"><span class="syncnow dim"[^>]*>All columns<\/span><\/span>/);
   assert.ok(!noteOf(ro).includes("f-sync"), "nothing of a sync the run does not say");
   const roOff = rowOf(renderTables({ ...CATALOG_STATE, tables: off, sourcesReadOnly: why, sourcesReadOnlyKind: "deployed" }), "public.customers");
-  assert.equal(cellOf(roOff, "sync"), `<span class="syncnow dim" title="This server&#39;s sources file can&#39;t be changed from here.">Off</span>`);
-  assert.match(noteOf(roOff), /<span class="fold f-sync"><span class="syncnow dim"[^>]*>Sync: Off<\/span><\/span>/);
+  assert.equal(cellOf(roOff, "sync"), `<span class="syncnow dim" title="This server&#39;s sources file can&#39;t be changed from here.">Off <span class="sync-from">(all tables)</span></span>`);
+  assert.match(noteOf(roOff), /<span class="fold f-sync"><span class="syncnow dim"[^>]*>Sync: Off <span class="sync-from">\(all tables\)<\/span><\/span><\/span>/);
   // ITS SYNC CHOICE AND ITS COLUMN FORM, OPENED: a popover anchored to the control in the column, or to the one in the
   // note where the column gave way; no row, no cell added
   const rowsOf = (h: string) => [...withoutPops(h).matchAll(/<tr\b[^>]*>/g)].length;
