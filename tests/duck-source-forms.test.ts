@@ -93,8 +93,9 @@ async function known(sql: string, values?: unknown[]): Promise<Answer> {
 }
 const ids = (...n: number[]): Answer => ({ fields: [["id", 23]], rows: n.map((i) => [String(i)]) });
 
-/** an answer Mason refuses by name on a 19 source, where Postgres 19 answers */
-const REFUSED = "refused: source-text-form";
+/** a statement of no table: the catalog Postgres (an 18) answers it, as on main, so it prints a short pg_lsn in
+ *  18's form where Postgres 19 writes 8 digits (the decided difference, Mason gap source-text-form) */
+const AS_MAIN = "the catalog's answer, as on main";
 /** each statement, its parameters, and Postgres 19.0's answer over the same rows */
 const CASES: Array<[string, unknown[] | undefined, Answer]> = [
   ["SELECT id, lsn FROM l ORDER BY id", undefined, { fields: [["id", 23], ["lsn", 3220]], rows: [["1", "0/016B3748"], ["2", "1/00000000"], ["3", null], ["4", "0/016B3748"], ["5", "FFFFFFFF/FFFFFFFF"], ["6", "0/00000000"]] }],
@@ -129,18 +130,17 @@ const CASES: Array<[string, unknown[] | undefined, Answer]> = [
   ["SELECT lsn FROM l INTERSECT SELECT '0/16B3748'::pg_lsn", undefined, { fields: [["lsn", 3220]], rows: [["0/016B3748"]] }],
   ["SELECT lsn::text AS t FROM l EXCEPT SELECT '0/16B3748'::pg_lsn::text ORDER BY 1", undefined, { fields: [["t", 25]], rows: [["0/00000000"], ["1/00000000"], ["FFFFFFFF/FFFFFFFF"], [null]] }],
   ["SELECT id, ARRAY['0/16B3748'::pg_lsn]::text AS a FROM l WHERE id = 1", undefined, { fields: [["id", 23], ["a", 25]], rows: [["1", "{0/016B3748}"]] }],
-  // a statement of no table is the catalog's (Postgres 18): one that would print a short pg_lsn in 18's form is
-  // refused by name (Mason gap source-text-form), and the rest are answered as Postgres 19 does
-  ["SELECT '0/16B3748'::pg_lsn", undefined, REFUSED],
-  ["VALUES ('0/16B3748'::pg_lsn), ('1/0')", undefined, REFUSED],
-  ["SELECT '0/016B3748'::pg_lsn AS a, '1/0'::pg_lsn::text AS b", undefined, REFUSED],
-  ["SELECT '{0/1,1/0}'::pg_lsn[] AS a", undefined, REFUSED],
-  ["SELECT '0/1'::pg_lsn UNION SELECT '0/00000001'::pg_lsn", undefined, REFUSED],
-  ["SELECT x FROM (VALUES ('0/1'::pg_lsn), ('16/B374D848')) v(x) WHERE x > '0/0'", undefined, REFUSED],
-  ["SELECT min(x) FROM (VALUES ('0/1'::pg_lsn), ('16/B374D848')) v(x)", undefined, REFUSED],
-  ["SELECT greatest('0/1'::pg_lsn, '0/2') AS g", undefined, REFUSED],
-  ["SELECT to_json('0/1'::pg_lsn) AS j", undefined, REFUSED],
-  ["SELECT CASE WHEN true THEN '0/1'::pg_lsn END AS c", undefined, REFUSED],
+  // a statement of no table is the catalog's (Postgres 18), as on main: a short pg_lsn prints in 18's form there
+  ["SELECT '0/16B3748'::pg_lsn", undefined, AS_MAIN],
+  ["VALUES ('0/16B3748'::pg_lsn), ('1/0')", undefined, AS_MAIN],
+  ["SELECT '0/016B3748'::pg_lsn AS a, '1/0'::pg_lsn::text AS b", undefined, AS_MAIN],
+  ["SELECT '{0/1,1/0}'::pg_lsn[] AS a", undefined, AS_MAIN],
+  ["SELECT '0/1'::pg_lsn UNION SELECT '0/00000001'::pg_lsn", undefined, AS_MAIN],
+  ["SELECT x FROM (VALUES ('0/1'::pg_lsn), ('16/B374D848')) v(x) WHERE x > '0/0'", undefined, AS_MAIN],
+  ["SELECT min(x) FROM (VALUES ('0/1'::pg_lsn), ('16/B374D848')) v(x)", undefined, AS_MAIN],
+  ["SELECT greatest('0/1'::pg_lsn, '0/2') AS g", undefined, AS_MAIN],
+  ["SELECT to_json('0/1'::pg_lsn) AS j", undefined, AS_MAIN],
+  ["SELECT CASE WHEN true THEN '0/1'::pg_lsn END AS c", undefined, AS_MAIN],
   ["SELECT pg_lsn '0/2' - pg_lsn '0/1' AS d, pg_lsn '0/2' > pg_lsn '0/01' AS g", undefined, { fields: [["d", 1700], ["g", 16]], rows: [["1", "t"]] }],
   ["SELECT '0/1'::pg_lsn = '0/00000001' AS e, '0/1'::pg_lsn IN ('0/01', '0/2') AS i", undefined, { fields: [["e", 16], ["i", 16]], rows: [["t", "t"]] }],
   ["SELECT x > '0/0' AS b FROM (VALUES ('0/1'::pg_lsn)) v(x)", undefined, { fields: [["b", 16]], rows: [["t"]] }],
@@ -151,14 +151,12 @@ const CASES: Array<[string, unknown[] | undefined, Answer]> = [
   ["SELECT '16/B374D848'::pg_lsn AS l, '{16/B374D848,NULL}'::pg_lsn[] AS a", undefined, { fields: [["l", 3220], ["a", 3221]], rows: [["16/B374D848", "{16/B374D848,NULL}"]] }],
 ];
 
-/** a refusal by name: `source-text-form` */
-const isRefusal = (got: Answer): boolean => typeof got === "string" && got.startsWith("0A000: a pg_lsn whose part after the slash has fewer than 8 hex digits");
-
 test("on a Postgres 19 source, a pg_lsn literal and parameter compare and print as the source writes them (issue 1198)", async () => {
   const differ: string[] = [];
   for (const [sql, values, want] of CASES) {
     const got = await ask(s19, sql, values);
-    if (want === REFUSED ? !isRefusal(got) : !util.isDeepStrictEqual(got, want)) differ.push(`${sql}\n    mason:      ${JSON.stringify(got)}\n    postgres 19: ${JSON.stringify(want)}`);
+    const expected = want === AS_MAIN ? await known(sql, values) : want;
+    if (!util.isDeepStrictEqual(got, expected)) differ.push(`${sql}\n    mason:      ${JSON.stringify(got)}\n    postgres 19: ${JSON.stringify(want)}`);
   }
   assert.deepEqual(differ, []);
 });
@@ -239,6 +237,65 @@ test("on a Postgres 19 source, a statement of no table that names a pg_lsn answe
     // a pg_lsn bound in binary (PGlite's client sends no binary parameter, so Postgres's answer is written here)
     const bound = await ask(s, "SELECT $1::pg_lsn AS l", [Buffer.from("00000016b374d848", "hex")]);
     if (!util.isDeepStrictEqual(bound, { fields: [["l", 3220]], rows: [["16/B374D848"]] })) differ.push(`a binary pg_lsn parameter: ${JSON.stringify(bound)}`);
+  }
+  assert.deepEqual(differ, []);
+});
+
+/**
+ * THE THIRD REVIEW OF PR 1201: a refusal of a statement of no table that would print a short pg_lsn turned away ones
+ * the catalog answers right. Some print an 8-digit value, or never the short one (`greatest('0/1'::pg_lsn, …)`,
+ * max). Some read its text in a way its form does not change (`IS NOT NULL`, `length(…) > 0`). Some print nothing
+ * (`WHERE false`). Some met Postgres's own error first (`1 / 0`). So no such statement is refused: each is answered by
+ * the catalog, as on main, on a 19 source too (Mason gap source-text-form is the difference where a short one prints).
+ */
+const ANSWERED: Array<[string, unknown[] | undefined]> = [
+  ["SELECT greatest('0/1'::pg_lsn, 'A/B374D848'::pg_lsn) AS g", undefined],
+  ["SELECT COALESCE('A/B374D848'::pg_lsn, '0/1') AS c", undefined],
+  ["SELECT CASE WHEN 1 = 1 THEN 'A/B374D848'::pg_lsn ELSE '0/1' END AS c", undefined],
+  ["SELECT NULLIF('A/B374D848'::pg_lsn, '0/1') AS n", undefined],
+  ["SELECT (ARRAY['0/1'::pg_lsn, 'A/B374D848'])[2] AS e", undefined],
+  ["SELECT x FROM (VALUES ('0/1'::pg_lsn), ('A/B374D848')) v(x) WHERE x > '0/5'", undefined],
+  ["SELECT max(x) AS m FROM (VALUES ('0/1'::pg_lsn), ('A/B374D848')) v(x)", undefined],
+  ["SELECT count(*) AS n FROM (VALUES ('0/1'::pg_lsn)) v(x) WHERE x::text <> ''", undefined],
+  ["SELECT '0/1'::pg_lsn::text IS NOT NULL AS b", undefined],
+  ["SELECT length('0/1'::pg_lsn::text) > 0 AS b", undefined],
+  ["SELECT x FROM (VALUES ('0/1'::pg_lsn, 'A/B374D848'::pg_lsn)) v(y, x)", undefined],
+  ["SELECT x FROM (SELECT '0/1'::pg_lsn AS y, 'A/B374D848'::pg_lsn AS x) s", undefined],
+  ["SELECT 'A/B374D848'::pg_lsn AS a WHERE '0/1'::pg_lsn < 'A/B374D848'", undefined],
+  ["SELECT row('0/1'::pg_lsn) IS NOT NULL AS b", undefined],
+  ["SELECT count(DISTINCT x::text) AS n FROM (VALUES ('0/1'::pg_lsn), ('0/01')) v(x)", undefined],
+  ["SELECT x FROM (VALUES ('0/1'::pg_lsn)) v(x) WHERE false", undefined],
+  ["SELECT '0/1'::pg_lsn AS l LIMIT 0", undefined],
+  ["SELECT 1 / 0 AS z, '0/1'::pg_lsn AS l", undefined],
+  ["SELECT pg_typeof('0/1'::pg_lsn)::text AS t", undefined],
+  ["SELECT $1::pg_lsn AS p, 'A/B374D848'::pg_lsn AS l", ["0/1"]],
+];
+
+/** an answer with every result column in binary, each value's bytes in hex */
+async function askBinary(s: Served, sql: string, values: unknown[]): Promise<Answer> {
+  const c = new pg.Client({ host: "127.0.0.1", port: s.api.port, database: "app", user: "mason", password: mintToken(API_KEY, 600).token });
+  await c.connect();
+  try {
+    return await c.query({ text: sql, values, binary: true, rowMode: "array", types: { getTypeParser: () => (v: unknown) => Buffer.isBuffer(v) ? v.toString("hex") : String(v) } } as pg.QueryConfig)
+      .then((r) => ({ fields: r.fields.map((f) => [f.name, f.dataTypeID] as [string, number]), rows: r.rows.map((x: unknown[]) => x.map((v) => v === null ? null : String(v))) }),
+        (e: pg.DatabaseError) => `${e.code}: ${e.message}`);
+  } finally { await c.end(); }
+}
+
+test("on a Postgres 19 source, a statement of no table holding a short pg_lsn is the catalog's, as on main, never refused (the third review of PR 1201)", async () => {
+  const differ: string[] = [];
+  for (const s of [s19, s19v]) {
+    for (const [sql, values] of ANSWERED) {
+      const [got, want] = [await ask(s, sql, values), await known(sql, values)];
+      if (!util.isDeepStrictEqual(got, want)) differ.push(`${s === s19v ? "allowlist on" : "allowlist off"}: ${sql}\n    mason:      ${JSON.stringify(got)}\n    postgres: ${JSON.stringify(want)}`);
+    }
+    // a binary result (pgjdbc's after five runs): the same bytes as an 18 source's, whose statement of no table is
+    // the catalog's on main and here alike
+    for (const sql of ["SELECT '0/1'::pg_lsn AS l WHERE $1::int = 1", "SELECT x FROM (VALUES ('0/1'::pg_lsn), ('1/0')) v(x) WHERE $1::int = 1",
+      "SELECT ARRAY['0/1'::pg_lsn, '1/0'] AS a WHERE $1::int = 1", "SELECT '0/1'::pg_lsn::text AS l WHERE $1::int = 1"]) {
+      const [got, want] = [await askBinary(s, sql, [1]), await askBinary(s18, sql, [1])];
+      if (typeof want === "string" || !util.isDeepStrictEqual(got, want)) differ.push(`binary: ${sql}\n    mason 19: ${JSON.stringify(got)}\n    mason 18: ${JSON.stringify(want)}`);
+    }
   }
   assert.deepEqual(differ, []);
 });

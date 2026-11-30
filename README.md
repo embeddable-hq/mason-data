@@ -410,8 +410,8 @@ It answers 1% differently, each by a decision it lists, and it refuses 6% with a
 instead. None was answered with a wrong value.
 
 [docs/SQL-SUPPORT.md](docs/SQL-SUPPORT.md) is generated from the code. It lists the 1,154 verified pieces (types, functions,
-operators, aggregates, window functions, casts, constructs and their forms). It also lists the 64 refused shapes, the
-20 that are answered differently and the 8 limits, each with what to write instead.
+operators, aggregates, window functions, casts, constructs and their forms). It also lists the 63 refused shapes, the
+21 that are answered differently and the 8 limits, each with what to write instead.
 <!-- END GENERATED -->
 
 [`docs/POSTGRES-API.md`](docs/POSTGRES-API.md) says how a query is answered and how this is tested.

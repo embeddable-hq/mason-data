@@ -523,7 +523,7 @@ export class DuckStore {
       // a SELECT of no table that orders text under a collation that is not byte order: the synced data's (issue 122);
       // one that maps case (upper, lower, initcap: issue 406) is the synced data's where its run answers it (the
       // listener's `answersCase`), else the catalog's, as before
-      ordersText: (catalog, text, paramOids, under, bindable) => ordersText({ catalog, text, paramOids, under, collations: resolver, bindable, forms }),
+      ordersText: (catalog, text, paramOids, under, bindable) => ordersText({ catalog, text, paramOids, under, collations: resolver, bindable }),
       // the sync's state, which EXPLAIN says how each copy is kept current from (src/duck/sync.ts KeptCurrent)
       copies,
       // a stored JSON path ready or gone (src/duck/kept.ts): the plans kept are made again

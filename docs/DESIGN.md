@@ -1097,18 +1097,18 @@ data still answered wrongly with no error: `greatest` and `least` of two `pg_lsn
 `substr('abcdef', -1, 3)`; a reversed combining mark; a two-dimensional array; and with the allowlist off, CASE,
 BETWEEN and `<` of `pg_lsn`. No guard of types can see those.
 
-So the owner decided (2026-11-26) that a statement of no table is the catalog's, exactly as on main. On a source whose
-form differs, one that would print a constant in the catalog's form is refused by name instead (`source-text-form`,
-`printsDiffering` in src/duck/pgtree.ts). It is kept narrow, so nothing main answered right is refused:
-- Only a constant whose text differs counts: a `pg_lsn` whose low half is short (`constDiffers`, read from the
-  constant's bytes). One of 8 digits after the slash is the catalog's, as before.
-- Only where its text is read: an output, or an expression that is not a boolean or a numeric (`::text`, to_json). A
-  comparison, `pg_lsn - pg_lsn`, and the new value `pg_lsn + n` makes are the same under either form.
-- A parameter has no value before its Bind, so the catalog answers it, and a short one prints in 18's form, as on main.
+So the owner decided (2026-11-26) that a statement of no table is the catalog's, exactly as on main. The third version
+then refused, on a source whose form differs, a statement of no table that would print a short `pg_lsn` constant in
+the catalog's form. Its review found that it turned away about 25 statements the catalog answers right. Some print an
+8-digit value, or never the short one (`greatest('0/1'::pg_lsn, 'A/B374D848')`, `max`). Some read the text in a way
+its form does not change (`IS NOT NULL`, `length(…) > 0`). Some print nothing (`WHERE false`, `LIMIT 0`). Some meet
+Postgres's own error first (`1 / 0`). A binary result was refused too, whose bytes are the same under both forms.
 
-It can over-refuse in one contrived shape. A VALUES list with a short `pg_lsn` in a column the statement never prints,
-beside one it does print, is refused. A value of every other built-in held type was compared between 18 and 19, and
-only `pg_lsn` differs.
+So the owner decided (2026-11-30) to drop the refusal. A statement of no table answers exactly as on main. On a 19
+source it prints a short `pg_lsn` in 18's form, whether written, bound as a parameter or computed. That is the decided
+difference `source-text-form` (src/duck/gaps.ts), held by `tests/duck-source-forms.test.ts`, since the oracle runs
+against 18. The way out is to select the value beside a synced table. A value of every other built-in held type was
+compared between 18 and 19, and only `pg_lsn` differs.
 
 What it does not cover is a source upgraded in place from 18 to 19, under a project that was synced before.
 - The forms are read at the start, so a run that stays up through the upgrade still writes literals in 18's form.

@@ -9,7 +9,7 @@ import { deparseSync, QuoteUtils } from "pgsql-deparser";
 import type { Node } from "libpg-query";
 import { HELD_ROW_INPUT, HELD_TYPE_INPUT } from "../api/postgres/schema.ts";
 import { CATALOG_FORMS, heldName, heldType, isHeldArray, PARAM_ARRAYS, type SourceForms } from "./held-types.ts";
-import { collationOids, datumBytes, functionsCalled, outputExpressions, printsDiffering, textOrdering, type TreeValue } from "./pgtree.ts";
+import { collationOids, functionsCalled, outputExpressions, textOrdering, type TreeValue } from "./pgtree.ts";
 import { gapRefusal, StatementError, type DuckPlan } from "./statement.ts";
 import { parseSql } from "../api/postgres/parser.ts";
 import { analyze, catalogRows, readParameters } from "./analyze.ts";
@@ -469,31 +469,13 @@ async function madeTypeRefusal(catalog: Parameters<typeof catalogRows>[0], code:
  * C.UTF-8's rules, never the source's ctype): the synced data's where its RUN answers the statement, which the caller
  * decides (src/api/postgres/server.ts `answersCase`), since what the catalog answered before is kept where the synced
  * data's plan or run fails.
- * "form" (issue 1198): it would print a constant whose text the source writes otherwise than the catalog (`forms`: a
- * pg_lsn whose low half has fewer than 8 hex digits, on Postgres 19; `printsDiffering`). The caller refuses it by name,
- * `source-text-form`. Every other such statement stays the catalog's, as before: a pg_lsn of 8 digits, a comparison,
- * arithmetic's boolean or numeric, a parameter (no value before its Bind). Why the catalog's and not the synced data's:
- * the synced data answered such statements' other values wrongly with no error (greatest of two pg_lsn as text, an
- * inet as a struct, `substr('abcdef', -1, 3)`), so no guard of types could tell (the owner's decision on PR 1201).
  */
-export async function ordersText(o: { catalog: (bytes: Uint8Array) => Promise<Uint8Array>; text: string; paramOids: readonly number[]; under: SessionState; collations: CollationResolver; bindable: boolean;
-  forms?: SourceForms }): Promise<"order" | "case" | "form" | null> {
+export async function ordersText(o: { catalog: (bytes: Uint8Array) => Promise<Uint8Array>; text: string; paramOids: readonly number[]; under: SessionState; collations: CollationResolver; bindable: boolean }): Promise<"order" | "case" | null> {
   const analysis = await analyze(o.catalog, o.text, o.paramOids, o.under);
   if ("refused" in analysis) return null;
   // the analysis as the session runs the statement: a simple Query binds no parameter, so one naming `$1` is Postgres's
   // 42P02, which the catalog answers (the analysis above is a Parse's, which would infer its type)
   if (!o.bindable && analysis.params.length > 0) return null;
-  const why = await orderOrCase(o, analysis);
-  if (why !== null) return why;
-  // a constant whose text the source writes otherwise (issue 1198), printed in the catalog's form: refused by the caller
-  const forms = o.forms ?? CATALOG_FORMS;
-  if (forms.differs.size === 0) return null;
-  return printsDiffering(analysis.tree, forms.differs, (c) => forms.constDiffers(Number(c.consttype), datumBytes(c.constvalue))) ? "form" : null;
-}
-
-/** `ordersText`'s "order" or "case", or null */
-async function orderOrCase(o: { catalog: (bytes: Uint8Array) => Promise<Uint8Array>; collations: CollationResolver },
-  analysis: Exclude<Awaited<ReturnType<typeof analyze>>, { refused: unknown }>): Promise<"order" | "case" | null> {
   const oids = collationOids(analysis.tree);
   if (oids.size === 0) return null;
   let resolved: StatementCollations;
@@ -532,15 +514,10 @@ async function orderOrCase(o: { catalog: (bytes: Uint8Array) => Promise<Uint8Arr
   // says which: a session keyword or sequence (`functionsCalled`), and a function it does not call immutable
   // (pg_proc.provolatile: pg_catalog.version() and format_type() are stable); such a statement stays the
   // catalog's, which answers it as this session's, as before (Mason gap fromless-numeric-text-order)
-  return await ownArgumentsOnly(o.catalog, analysis.tree) ? "case" : null;
-}
-
-/** whether every value of a statement is its own arguments', never the server's or the session's (`ordersText`) */
-async function ownArgumentsOnly(catalog: (bytes: Uint8Array) => Promise<Uint8Array>, tree: TreeValue): Promise<boolean> {
-  const called = functionsCalled(tree);
-  if (called.session || called.oids.has(0)) return false;
-  const unpure = await catalogRows(catalog, `SELECT 1 FROM pg_catalog.pg_proc WHERE oid IN (${[...called.oids, 0].join(", ")}) AND provolatile <> 'i' LIMIT 1`);
-  return unpure.length === 0;
+  const called = functionsCalled(analysis.tree);
+  if (called.session || called.oids.has(0)) return null;
+  const unpure = await catalogRows(o.catalog, `SELECT 1 FROM pg_catalog.pg_proc WHERE oid IN (${[...called.oids].join(", ")}) AND provolatile <> 'i' LIMIT 1`);
+  return unpure.length === 0 ? "case" : null;
 }
 
 const NUMERIC = 1700, NUMERIC_ARRAY = 1231;
