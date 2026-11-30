@@ -135,6 +135,9 @@ port.on("message", (m: Request) => {
           const left = new Map<string, { at: number; reason: string }>();
           await instance.exec("BEGIN");
           for (const [at, statement] of m.statements.entries()) {
+            // past the tables' statements (the roles' grants, the setup) a table left out is the next try's: those are
+            // made from its schema, and a grant on a table left out would fail the start
+            if (left.size > 0 && at >= (m.owners?.length ?? 0)) break;
             const owners = m.owners?.[at] ?? [];
             if (owners.some((t) => left.has(t))) continue;
             await instance.exec("SAVEPOINT mason_ddl");

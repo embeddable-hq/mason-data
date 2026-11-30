@@ -445,9 +445,12 @@ async function boots<T>(work: () => Promise<T>): Promise<[T, number]> {
 }
 
 test("one start of the catalog finds every table it refuses, never a boot for each (issue 1206)", async () => {
-  // four tables the catalog refuses, beside tables it holds: one boot, as a start with none
+  // four tables the catalog refuses, beside tables it holds: one boot, as a start with none. Under a role granted every
+  // table, those refused included, as `tables: all` resolves (the run's review: a grant on a table left out failed the start)
   const lines: string[] = [];
-  const own = new PgCatalog({ database: "shop", tables: [orders, oid8Table("odd0"), customers, oid8Table("odd1"), regions, oid8Table("odd2", "stats"), oid8Table("odd3")] }, { log: (l) => lines.push(l) });
+  const tables = [orders, oid8Table("odd0"), customers, oid8Table("odd1"), regions, oid8Table("odd2", "stats"), oid8Table("odd3")];
+  const everything = new Map([["everything", grants("everything", tables.map((t) => [`${t.schema ?? "public"}.${t.name}`, "all"]))]]);
+  const own = new PgCatalog({ database: "shop", tables }, { log: (l: string) => lines.push(l), roles: everything } as never);
   try {
     const [served, booted] = await boots(() => own.run(simpleQuery("SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM regions)")));
     assert.deepEqual(rowsOf(served), [["0", "0"]]);

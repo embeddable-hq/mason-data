@@ -51,9 +51,10 @@ differ from Postgres — the engine's own rules (what is answered, what is refus
   (`leftOutReason`: the columns of a type the catalog lacks, and the `exclude:` to write), never the engine's name. Only
   a refused statement of no table fails the start. Why: one `oid8` column from Postgres 19 failed every statement of
   every session. DETECTOR: `tests/postgres-api/catalog.test.ts` "issue 1197". **Every table refused is found on ONE
-  boot** (catalog-worker.ts `init`, issue 1206): the DDL runs in one transaction, a savepoint a statement, the pass
-  rolled back when it left a table out, and the next try runs on the instance already booted. Why: a boot each, ~2 s,
-  and a session's first statement waited for all of them. **A check of the tables (`PgCatalog.probe`) starts nothing
+  boot** (catalog-worker.ts `init`, issue 1206): the DDL runs in one transaction, a savepoint a statement. A pass that
+  left a table out stops at the tables' last statement (the roles' grants are made from the next try's schema: a grant
+  on a table left out failed the start) and is rolled back, and the next try runs on the instance already booted. Why:
+  a boot each, ~2 s, and a session's first statement waited for all of them. **A check of the tables (`PgCatalog.probe`) starts nothing
   where the catalog's own facts decide it** (`catalogVerdict`: its types, the ones a btree key takes, collations, read
   once at its first start, `FACTS_SQL`; and the types it said it lacks). It is fail closed: a table is decided held only
   when every statement `catalogDdlOwned` makes for it is one the catalog takes, and anything the rules do not cover is a
