@@ -71,3 +71,10 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   `mason status`, `mason wait` and the log name its columns and the line to add: `exclude: [<columns>]` on its entry in
   the sources file. A query of it is told the same. Any other type the source has and Mason cannot serve is handled the
   same way.
+- **A query that read a `pg_catalog` or `information_schema` table together with a synced table could give wrong
+  rows.** For example, `SELECT count(*) FROM orders JOIN pg_class c ON c.relname = 'orders'` counted each row twice,
+  and a join on `pg_namespace` or `pg_type` found no rows. Some such queries failed instead, with an error that named an
+  internal engine's setting. Now such a query is refused by name (`Mason gap catalog-beside-synced`), wherever the
+  catalog table is read: a join, a subquery, a WITH query, a UNION, or a view of your database that reads one. Query
+  the catalog in a statement of its own, and the synced tables in another. A query of `pg_catalog` or
+  `information_schema` alone is answered as before, and so is every query a BI tool sends when it connects.

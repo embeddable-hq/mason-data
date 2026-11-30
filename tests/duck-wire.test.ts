@@ -9623,3 +9623,92 @@ test("the review of PR 1092: a TABLESAMPLE's arguments never run in the catalog 
     assert.deepEqual(await state(), before, "the catalog every session shares is as it was");
   } finally { await c.end(); await other.end(); }
 });
+
+// ISSUE 1095: a statement that read a table of pg_catalog or information_schema beside a synced table went to the
+// synced data, which answered from its own imitation of the catalog: no pg_catalog schema, no system relation at its OID,
+// none of Postgres's types, and each synced table listed twice. So it counted 0, 6 or 3 where Postgres counted 3, 3 or 63,
+// with no error, and a scalar subquery of pg_class raised the engine's error naming its own setting. The class: one
+// statement read by two engines' catalogs, with no single one able to answer it. The decision: Postgres's analysis is
+// the one reader of what a statement reads (every range table, at every depth, a view's definition too), and a read of
+// a relation initdb made beside the synced data is refused by name; the catalog alone stays the catalog Postgres's.
+test("issue 1095: a query that reads the catalog beside a synced table is refused by name, at every depth; the catalog alone is answered as before", async () => {
+  const refused = (e: pg.DatabaseError, sql: string): boolean => {
+    assert.equal(e.code, "0A000", `${sql}: ${e.message}`);
+    assert.match(e.detail ?? "", /^Mason gap catalog-beside-synced\b/, sql);
+    assert.match(e.message, /^Mason cannot answer a query that reads (pg_catalog|information_schema)\.\w+(, \w+\.\w+)* together with the synced data$/, sql);
+    assert.match(e.hint ?? "", /query the catalog in a statement of its own/, sql);
+    assert.doesNotMatch(`${e.message} ${e.hint ?? ""}`, /duckdb|scalar_subquery/i, sql);
+    return true;
+  };
+  const c = await client();
+  try {
+    for (const sql of [
+      // the issue's table: wrong counts at main, with no error
+      "SELECT count(*) FROM orders JOIN pg_namespace n ON n.nspname = 'pg_catalog'",
+      "SELECT count(*) FROM orders JOIN pg_class c ON c.relname = 'orders'",
+      "SELECT count(*) FROM orders JOIN pg_type y ON y.typname = 'pg_lsn'",
+      "SELECT o.id FROM orders o JOIN pg_class c ON c.oid = 1259 ORDER BY 1",
+      "SELECT count(*) FROM orders JOIN pg_attribute a ON a.attname = 'relname'",
+      "SELECT count(*) FROM pg_class c WHERE c.relname = 'orders' AND EXISTS (SELECT 1 FROM orders)",
+      // the engine's 22023 naming its own setting, and an internal error, at main
+      "SELECT o.id, (SELECT c.relkind FROM pg_class c WHERE c.relname = 'orders') FROM orders o ORDER BY 1",
+      "SELECT o.id, a.attname FROM orders o JOIN pg_attribute a ON a.attrelid = 'orders'::regclass AND a.attnum = 1 ORDER BY 1",
+      // information_schema, refused as unverified at main
+      "SELECT count(*) FROM orders JOIN information_schema.columns c ON c.table_name = 'orders'",
+      // every depth: IN, a WITH query on either side, a LATERAL, each arm of a set operation, a derived table's EXISTS,
+      // a view of pg_catalog, a name qualified
+      "SELECT count(*) FROM orders WHERE id IN (SELECT oid::int8 FROM pg_class WHERE relname = 'pg_class')",
+      "WITH c AS (SELECT relname FROM pg_class WHERE relname = 'orders') SELECT count(*) FROM orders, c",
+      "WITH o AS (SELECT id FROM orders) SELECT count(*) FROM o JOIN pg_namespace n ON n.nspname = 'public'",
+      "SELECT count(*) FROM orders o, LATERAL (SELECT relname FROM pg_class WHERE relname = o.status) l",
+      "SELECT status FROM orders UNION ALL SELECT relname::text FROM pg_class WHERE relname = 'orders'",
+      "SELECT relname::text FROM pg_class WHERE relname = 'orders' UNION SELECT status FROM orders ORDER BY 1",
+      "SELECT count(*) FROM (SELECT id FROM orders INTERSECT SELECT 1 FROM pg_namespace WHERE nspname = 'public') s",
+      "SELECT count(*) FROM (SELECT * FROM orders WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relname = 'orders')) s",
+      "SELECT count(*) FROM orders JOIN pg_tables p ON p.tablename = 'orders'",
+      "EXPLAIN SELECT count(*) FROM orders JOIN pg_class c ON c.relname = 'orders'",
+    ]) await assert.rejects(c.query(sql), (e: pg.DatabaseError) => refused(e, sql), sql);
+    // bound, through the extended protocol
+    const bound = "SELECT count(*) FROM orders JOIN pg_class c ON c.relname = $1";
+    await assert.rejects(c.query(bound, ["orders"]), (e: pg.DatabaseError) => refused(e, bound), bound);
+    // a name the session's search_path resolves to information_schema, written with no schema
+    await c.query("SET search_path = public, information_schema");
+    const unqualified = "SELECT count(*) FROM orders JOIN columns c ON c.table_name = 'orders'";
+    try { await assert.rejects(c.query(unqualified), (e: pg.DatabaseError) => refused(e, unqualified), unqualified); }
+    finally { await c.query("RESET search_path"); }
+    // the request log names the gap
+    assert.equal(recorded.findLast((r) => r.payload === unqualified)?.gap, "catalog-beside-synced");
+    // the catalog alone, and the synced tables alone, are answered as Postgres answers them
+    for (const sql of [
+      "SELECT count(*) FROM pg_class c WHERE c.relname = 'orders'",
+      "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = 'orders'::regclass AND a.attnum > 0 ORDER BY a.attnum",
+      "SELECT column_name::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders' ORDER BY ordinal_position",
+      "WITH x AS (SELECT oid FROM pg_class WHERE relname = 'orders') SELECT count(*) FROM x",
+      "SELECT count(*) FROM pg_class WHERE relname = 'orders' UNION ALL SELECT count(*) FROM pg_namespace WHERE nspname = 'public'",
+      "SELECT typname FROM pg_type WHERE typname = 'pg_lsn'",
+      "SELECT count(*) FROM orders",
+    ]) assert.deepEqual((await answer(c, sql)).rows, (await postgres(sql)).rows, sql);
+  } finally { await c.end(); }
+  // a view of the database's that reads the catalog, alone or beside a synced table, with the allowlist off as the
+  // oracle and scripts/duck-repro.ts plan: refused by name, its definition read as the expansion plans it
+  const catalogDb = new PGlite();
+  try {
+    await catalogDb.waitReady;
+    const viewed: PgSchema = { database: "app", tables: [{ name: "t", primaryKey: ["id"], joins: [], columns: [{ name: "id", type: "int4" }, { name: "b", type: "text" }] }],
+      views: [{ schema: "public", name: "catv", definition: " SELECT relname, relkind FROM pg_class WHERE relname IN ('t', 'catv');" },
+        { schema: "public", name: "tv", definition: " SELECT id, b FROM public.t;" }] };
+    for (const s of [...catalogDdl(viewed), ...catalogViews(viewed)]) await catalogDb.exec(s);
+    const catalog = (b: Uint8Array): Promise<Uint8Array> => catalogDb.execProtocolRaw(b);
+    const outcome = async (sql: string): Promise<string> => {
+      try {
+        await planDuck({ catalog, text: sql, stmt: (await parseSql(sql)).stmts![0]!.stmt as Parameters<typeof planDuck>[0]["stmt"],
+          base: 0, paramOids: [], searchPath: "public", timeZone: "UTC", collations: CollationResolver.of({ kind: "bytes" }), verified: null });
+        return "answered";
+      } catch (e) { return e instanceof StatementError ? `${e.fields.code} ${e.gap ?? ""} ${e.fields.message}` : `thrown ${String(e)}`; }
+    };
+    for (const sql of ["SELECT count(*) FROM catv", "SELECT count(*) FROM catv JOIN t ON t.b = catv.relname", "SELECT count(*) FROM tv JOIN pg_namespace n ON n.nspname = 'public'"]) {
+      assert.match(await outcome(sql), /^0A000 catalog-beside-synced Mason cannot answer a query that reads pg_catalog\.pg_(class|namespace) together with the synced data$/, sql);
+    }
+    assert.equal(await outcome("SELECT count(*) FROM tv"), "answered");
+  } finally { await catalogDb.close(); }
+});

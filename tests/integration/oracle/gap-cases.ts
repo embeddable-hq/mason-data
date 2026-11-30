@@ -50,6 +50,8 @@ export const GAP_CASES: Array<{ gap: GapId; sql: string }> = [
   // (an array of fractions over a quotient: one fraction at a time is answered, by the picked row's exact value)
   { gap: "numeric-ordered-set", sql: "SELECT percentile_disc(ARRAY[0.25, 0.75]) WITHIN GROUP (ORDER BY n2 / 3) FROM typed" },
   { gap: "view-forms", sql: "SELECT happy FROM happy" },
+  // (issue 1095: the synced data's own imitation of pg_namespace has no pg_catalog, so the join counted 0)
+  { gap: "catalog-beside-synced", sql: "SELECT count(*) FROM typed JOIN pg_namespace n ON n.nspname = 'pg_catalog'" },
   { gap: "enum-forms", sql: "SELECT id, t::text::mood[] FROM moods WHERE false" },
   // (issue 929: a whole number beside a numeric(38,30) keeps 19 of its decimals, so 1e-30 matches 0)
   { gap: "whole-beside-many-decimals", sql: "SELECT o.id, 0.000000000000000000000000000001::numeric(38,30) IN (SELECT o.id::numeric - 1) AS m FROM public.one o" },
