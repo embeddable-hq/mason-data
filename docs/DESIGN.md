@@ -882,7 +882,8 @@ long transaction elsewhere does not hold a table back.
 
 **Where.** `src/duck/publication.ts` (`WriterWait`, `writersSql`, `openSql`, `writersOver`, `writersRecheckMs`),
 `src/duck/sync.ts` (`writersOverNow`, `writersOpenNow`, `checkWriters`, `writersPending`, `catchUp`, `catchUpSide`,
-`swapCaughtUp`, `streamTable`); `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`.
+`swapCaughtUp`, `streamTable`); `tests/integration/cli-join-open.itest.ts`, `tests/integration/duck-writers-read.itest.ts`,
+`tests/duck-publication.test.ts`.
 
 ### One entry's problem holds its table alone (issue 1074, 2026-11-16)
 

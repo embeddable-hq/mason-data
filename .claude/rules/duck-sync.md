@@ -20,6 +20,7 @@ paths:
   - "tests/integration/cli-table-rename.itest.ts"
   - "tests/integration/cli-table-drop.itest.ts"
   - "tests/integration/cli-join-open.itest.ts"
+  - "tests/integration/duck-writers-read.itest.ts"
   - "src/duck/kept.ts"
   - "src/duck/compact.ts"
   - "tests/duck-compact.test.ts"
@@ -236,8 +237,8 @@ paths:
   line (`streamTable`: phase `waits`, `catchUp.waits`, `kept.waits`). No lock is taken on a table, and nothing waits on
   the database. A read that fails is a failed catch-up (backed off), or keeps a whole sync behind; a pass's check that
   fails leaves the wait, said once, and never fails the pass. On a standby the snapshot decides instead
-  (`writersOver`). DETECTOR: `tests/integration/cli-join-open.itest.ts`, `tests/duck-publication.test.ts`. ("A table
-  that joins a publication")
+  (`writersOver`). DETECTOR: `tests/integration/cli-join-open.itest.ts`, `tests/integration/duck-writers-read.itest.ts`,
+  `tests/duck-publication.test.ts`. ("A table that joins a publication")
 - **A batch is committed before it is acknowledged**: whole transactions applied in one DuckDB transaction with the
   position they end at (`_mason.stream_state`), and only then sent to Postgres; a run that dies between skips what its
   record says it applied.
