@@ -16,6 +16,8 @@ import { projectFiles } from "../src/lib/project-files.ts";
 import { exitOf, FAILURE_CODES, type FailureCode } from "../src/cli/command.ts";
 import { bodyCovered, bodyShown, echoForms, echoToken, inputsOf, measureGate, runForms, runToken, seen, SERVED, showsRun } from "./hosted-fake.ts";
 import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
+import { servedElsewhere } from "../src/cli/deploy.ts";
 
 const newToken = (kind: "pat" | "ci" = "pat"): string => `masondata_${kind}_${randomBytes(32).toString("base64url")}`;
 const SECRETS: string[] = [];
@@ -1442,6 +1444,20 @@ test("mason deploy asks the replica's Mason before it sends: a pin that fits nei
   assert.equal(posts(unpinned.requests).length, 1);
 });
 
+test("the fix line of a replica served elsewhere is inert in a shell: the address is a shell word, so even a value no real host has would run nothing — each MASON_CLOUD_URL=… of it, run by bash, sets the variable to the address and creates no file (the review of PR 1236)", { skip: process.platform === "win32" ? "no bash" : false }, () => {
+  const dir = temp("mason-shell-");
+  for (const at of ["https://other.example.com", "https://other.example.com:8443", ...HOSTILE_HOSTS.map((h) => h.replace(/\.$/, ""))]) {
+    const f = servedElsewhere("acme/shop", at, "https://app.example.com");
+    const words = [...f.fix!.matchAll(/MASON_CLOUD_URL=(\S+) /g)].map((m) => m[1]!);
+    assert.equal(words.length, 2, f.fix);
+    for (const w of words) {
+      const got = execFileSync("bash", ["-c", `MASON_CLOUD_URL=${w} printenv MASON_CLOUD_URL`], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH ?? "" } });
+      assert.equal(got, `${at}\n`, `${at}: the shell reads the address as it is`);
+    }
+    assert.deepEqual(fs.readdirSync(dir), [], `${at}: the line ran something`);
+  }
+});
+
 /** A replica as the service says it, served at `service` (docs/HOSTED-API.md `Replica.service`). */
 const servedAt = (service: unknown): Reply => ({ status: 200, body: { replica: { ...(replicaSaying() as { body: { replica: Record<string, unknown> } }).body.replica, service } } });
 
@@ -1500,10 +1516,19 @@ test("mason deploy: a replica.service that names the address asked, as the URL p
   }
 });
 
-test("mason deploy: a replica.service that is no origin — a path, a query, a fragment, a user and password, plain http to another host, another scheme, not a URL, not a string — refuses the answer whole, and nothing is sent (issue 1235)", async () => {
+/** Hosts the URL parser takes that are no real host: a shell's command substitution, a backtick, a brace expansion (which
+ *  gets past the parser's lower case and its ban on spaces), other characters a shell reads, an underscore, a trailing
+ *  dot (the review of PR 1236) */
+const HOSTILE_HOSTS = ["https://x$({touch,pwned}).example", "https://a`id`.example", "https://x{a,b}.example", "https://x$(id).example",
+  "https://x;id.example", "https://x&id.example", "https://x'a'.example", "https://x!a.example", "https://x*.example", "https://x=a.example",
+  "https://a_b.example.com", "https://other.example.com."];
+
+test("mason deploy: a replica.service that is no origin — a path, a query, a fragment, a user and password, plain http to another host, another scheme, not a URL, not a string, a host the URL parser takes that is no real host ($(…), a backtick, braces, a trailing dot) — refuses the answer whole, and nothing is sent (issue 1235)", async () => {
   const { root } = project();
+  // the URL parser takes each of these as a host: only the CLI's own rule refuses them
+  for (const h of HOSTILE_HOSTS) assert.doesNotThrow(() => new URL(h), h);
   for (const service of ["https://other.example.com/eu", "https://other.example.com/?region=eu", "https://other.example.com/#eu", "https://user:pw@other.example.com",
-    "http://other.example.com", "ftp://other.example.com", "other.example.com", "", 443, { origin: "https://other.example.com" }]) {
+    "http://other.example.com", "ftp://other.example.com", "other.example.com", "", 443, { origin: "https://other.example.com" }, ...HOSTILE_HOSTS]) {
     const what = JSON.stringify(service);
     const { a, requests, asked } = await deployWith({ replica: servedAt(service) }, root, ["--replica", "acme/shop", "--json"]);
     assert.equal(a.code, 1, `${what}: ${a.stdout}`);
@@ -1512,7 +1537,7 @@ test("mason deploy: a replica.service that is no origin — a path, a query, a f
     const e = (JSON.parse(a.stdout) as { error: { code: string; message: string } }).error;
     assert.equal(e.code, "failed", what);
     assert.match(e.message, /answered GET \/v1\/replicas\/acme\/shop\?project=1 with 200, where what the replica runs was asked for$/, what);
-    assert.doesNotMatch(a.stdout, /other\.example|user:pw/, `${what}: the value is never printed`);
+    assert.doesNotMatch(a.stdout, /other\.example|user:pw|\.example/, `${what}: the value is never printed`);
   }
   // the token in the address: refused whole, as every answer is, and never printed
   const token = newToken("ci"); SECRETS.push(token);
@@ -1535,6 +1560,9 @@ test("mason deploy: a 421 with the failure shape is said in the service's words 
   // to the POST (a service that does not answer the question): the same words and step, never the POST's own
   const posted = await deployWith({ post: misdirected }, root, ["--replica", "acme/shop"]);
   assert.equal(posted.a.code, 1, posted.a.stderr);
+  // sent once: fetch sends a request again by itself after a 421 when it can send its body again, and the project is
+  // never sent twice to the address that refused it (the review of PR 1236)
+  assert.equal(posts(posted.requests).length, 1, "the project is sent once");
   assert.equal(afterPlan(posted.a.stderr), "✗ mason deploy: acme/shop is served at https://other.example.com\n  why   the service said misdirected, HTTP 421\n  fix   use https://other.example.com\n\n" +
     "Next:\n  MASON_CLOUD_URL=<address> mason login         set MASON_CLOUD_URL to the address it names, and log in there\n");
 });

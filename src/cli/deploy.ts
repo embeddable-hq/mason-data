@@ -94,6 +94,7 @@ import { readGenerated } from "./generated-files.ts";
 import { refusalText } from "../duck/generated-plan.ts";
 import { MAX_POLL_SECONDS, MIN_POLL_SECONDS, parseDuration } from "../lib/table-sync.ts";
 import { textEntry } from "../lib/log.ts";
+import { shellWord } from "../lib/shell-word.ts";
 import { sayAgain } from "./commands.ts";
 import { err as styleErr, out as styleOut, stepRenderer, type Style } from "./style.ts";
 import { version } from "./version.ts";
@@ -204,9 +205,10 @@ export const DEPLOY: CommandSpec & { needs: "files" } = {
   version, or whose answer cannot be read, leaves the check to the replica, which refuses such a project itself;
   a JSON answer that carries the login's token, or a token's shape, anywhere (its words included) is refused,
   and nothing is sent.
-  When its answer says another address serves the replica (or it answers 421), nothing is sent: it says both
-  addresses and the way out, MASON_CLOUD_URL=<address> mason login, then mason deploy again with that
-  MASON_CLOUD_URL set. It never sends the project or the login to that address by itself.
+  When its answer says another address serves the replica, nothing is sent: it says both addresses and the way
+  out, MASON_CLOUD_URL=<address> mason login, then mason deploy again with that MASON_CLOUD_URL set. A 421 to that
+  question stops it too, nothing sent, said in the service's words. It never sends the project or the login to
+  another address by itself.
 
   Exit status: 0 the replica runs it (or a dry run printed); 1 refused here (a removal not confirmed included; on
   a dry run signed in, a pin the replica would not run, a replica served at another address or an answer carrying
@@ -533,12 +535,15 @@ const stateLine = (s: DeployState): string => `${STATUS_WORDS[s.status]}${s.phas
 export const MAX_PROJECT_ANSWER = 8 * 1024 * 1024;
 /**
  * A REPLICA SERVED AT ANOTHER ADDRESS (`Replica.service`): nothing was sent, and nothing is sent there by the CLI. The
- * way out is the person's: log in at that address and deploy with it set. Code `refused`, exit 1.
+ * way out is the person's: log in at that address and deploy with it set. Code `refused`, exit 1. The address is the
+ * service's value, held to a real host (`serviceAddress`), and still written as a shell word where it is part of a line
+ * to run (`shellWord`): a coding agent runs what it is given, so no service value is a command line unless it is inert.
  */
 export function servedElsewhere(name: string, at: string, base: string): Failure {
+  const word = shellWord(at);
   return { message: `${name} is served at ${at}, not at ${base}, so nothing was sent`, code: "refused",
     why: `the service at ${base} says another address serves ${name}, and mason deploy sends a project or a login only to the address you set`,
-    fix: `run MASON_CLOUD_URL=${at} mason login, then run mason deploy again with MASON_CLOUD_URL=${at} set`,
+    fix: `run MASON_CLOUD_URL=${word} mason login, then run mason deploy again with MASON_CLOUD_URL=${word} set`,
     next: [[`mason replica status ${name}`, "where it is served"]] };
 }
 

@@ -296,11 +296,13 @@ test("mason replica status and list say where a replica is served, when the serv
   const lj = await hosted(lists, ["list", "acme", "--json"]);
   assert.deepEqual((JSON.parse(lj.a.stdout) as { replicas: Array<{ service: unknown }> }).replicas.map((r) => r.service), [OTHER, null]);
   // no origin: refused whole, said by its status, never printed
-  for (const service of [`${OTHER}/eu`, "https://user:pw@other.example.com", "http://other.example.com", "other.example.com", 443]) {
+  // (and a host the URL parser takes that is no real host: a shell's $(…), a backtick, braces, a trailing dot; the review of PR 1236)
+  for (const service of [`${OTHER}/eu`, "https://user:pw@other.example.com", "http://other.example.com", "other.example.com", 443,
+    "https://x$({touch,pwned}).example", "https://a`id`.example", "https://x{a,b}.example", `${OTHER}.`]) {
     const x = await hosted(() => ok({ replica: replicaOf({ service }) }), ["status", "acme/shop", "--json"]);
     assert.equal(x.a.code, 1, JSON.stringify(service));
     assert.match((JSON.parse(x.a.stdout) as { error: { message: string } }).error.message, / answered GET \/v1\/replicas\/acme\/shop with 200, where a replica's state was asked for$/);
-    assert.doesNotMatch(x.a.stdout, /other\.example/);
+    assert.doesNotMatch(x.a.stdout, /\.example/);
   }
   // a 421: the service's words, its code refused, and the CLI's own step, never the service's next
   const misdirected = (): Reply => ({ status: 421, body: { error: { code: "misdirected", message: `acme/shop is served at ${OTHER}`, fix: `use ${OTHER}` }, next: [{ command: "mason destroy" }] } });
