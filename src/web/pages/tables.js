@@ -204,7 +204,8 @@ export function renderTableAdded(b, saved = false) {
   const l = addedLines(b);
   const savedSync = saved === true || saved === "sync";
   const name = entryName(b.table);
-  const head = savedSync ? `Saved ${name}'s sync.`
+  // a sync saved as the sync for all tables says so (issue 1217): it changes when that does
+  const head = savedSync ? (b.sync.from === "entry" ? `Saved ${name}'s sync.` : `Saved ${name}'s sync: the same as all tables.`)
     : saved === "columns" ? (b.already ? `Nothing changed: ${name} already syncs ${columnsWords(b)}.` : `Saved ${name}'s columns: ${columnsWords(b)}.`)
     : l.line;
   // after a column form, its sync is as it was: not said again
@@ -403,7 +404,7 @@ export const syncNoteId = (table) => `sync-note-tables-${table}`;
 /** An interval in words: 300 → "5 minutes", 3600 → "hour". */
 const intervalWords = (seconds) => seconds % 86_400 === 0 ? (seconds === 86_400 ? "day" : `${seconds / 86_400} days`)
   : seconds % 3600 === 0 ? (seconds === 3600 ? "hour" : `${seconds / 3600} hours`)
-  : seconds % 60 === 0 ? `${seconds / 60} minute${seconds === 60 ? "" : "s"}` : `${seconds} seconds`;
+  : seconds % 60 === 0 ? (seconds === 60 ? "minute" : `${seconds / 60} minutes`) : `${seconds} seconds`;
 const UNIT = { s: 1, m: 60, h: 3600, d: 86_400 };
 /** A sync as the sources file writes it (`off`, `poll 5m`, `replication`) in the page's words: Off, Every 5 minutes,
  *  Live (replication) — "replication" kept beside Live, the word the file and `mason add --sync` use. */
@@ -422,8 +423,29 @@ export function keptSync(t) {
   return null;
 }
 
-/** `POST /api/pick`'s body for a sync chosen: only its sync, its columns and key kept (`mason add <table> --sync …`). */
+/** `POST /api/pick`'s body for a sync chosen: only its sync, its columns and key kept (`mason add <table> --sync …`).
+ *  `FOLLOW_DEFAULT` takes the table's own `sync:` off, so it follows the sync for all tables (`--sync default`). */
 export const syncBody = (table, sync) => ({ table, picked: true, sync, keep: true });
+/** The Sync choice's "Same as all tables": the value `/api/pick` and `mason add --sync` take for it (src/lib/table-sync.ts
+ *  `FOLLOW_DEFAULT`, issue 1217). */
+export const FOLLOW_DEFAULT = "default";
+
+/**
+ * WHERE AN ADDED TABLE'S SYNC COMES FROM, in the page's words (issue 1217): "all tables" when its entry has no `sync:`
+ * of its own and it follows the sources file's for all tables, "this table only" when it has its own, which stays when
+ * the sync for all tables changes. From `/api/state` `tables[].entry.sync` (its own, or null); null when the run does
+ * not say it (a table not added, or an older run).
+ */
+export function syncFrom(t) {
+  const own = t.entry?.sync;
+  return own === undefined ? null : own === null ? "all tables" : "this table only";
+}
+
+/** A poll's interval in seconds, from its value as the file writes it (`poll 1h` → 3600), or null for no poll. */
+const pollSeconds = (value) => {
+  const m = /^poll (\d+)([smhd])$/.exec(value ?? "");
+  return m ? Number(m[1]) * UNIT[m[2]] : null;
+};
 
 /** What Live keeps on the database, said wherever it can be chosen (issue 840). */
 export const LIVE_SLOT_WORDS = "Live keeps a replication slot on your database. While Mason is not reading it (stopped or down), " +
@@ -457,6 +479,19 @@ export function pollCostLine(p) {
 /** What a choice asks before it is saved, or null: a poll of a big table (its cost on the database), Live with a
  *  warning (each said). `c`: `GET api/tables/<table>/sync`'s answer. */
 export function syncQuestion(c, value) {
+  // "Same as all tables" asks what the sync for all tables would ask, unless the table follows it already
+  if (value === FOLLOW_DEFAULT) {
+    const all = c.default;
+    if (!all || (c.sync !== null && c.sync.from !== "entry")) return null;
+    const seconds = pollSeconds(all.value);
+    if (seconds !== null && c.bigRows) {
+      const lead = pollCostLead(c), line = pollCostLine({ seconds, cost: all.cost });
+      return { lines: lead && line ? [lead, line] : [`${entryName(c.table)} has more than 1,000,000 rows, and each scheduled sync scans it whole on your database.`],
+        ask: `Scan all of ${entryName(c.table)} on your database every ${intervalWords(seconds)}, the same as all tables?`, yes: "Use the sync for all tables" };
+    }
+    const warned = all.value === "replication" ? c.live.checks.filter((x) => x.state === "warn") : [];
+    return warned.length ? { lines: warned.map((x) => `${x.name}: ${x.detail}`), ask: `Keep ${entryName(c.table)} up to date by logical replication, the same as all tables, with ${warned.length === 1 ? "this warning" : "these warnings"}?`, yes: "Use the sync for all tables" } : null;
+  }
   const poll = c.polls.find((p) => p.sync === value);
   if (poll && c.bigRows) {
     const lead = pollCostLead(c), line = pollCostLine(poll);
@@ -473,7 +508,8 @@ const checkLine = (x) => `<li class="check">${status(CHECK_WORDS[x.state][0], CH
   `${x.sql ? `<pre class="sql"><code>${esc(x.sql)}</code></pre>` : ""}</li>`;
 
 /**
- * A TABLE'S SYNC CHOICE (a dialog beside its sync, `pop`): Off, a poll at each preset — each saying it scans the whole
+ * A TABLE'S SYNC CHOICE (a dialog beside its sync, `pop`): first Same as all tables (issue 1217: the sync the table
+ * follows with no `sync:` of its own, `c.default`, saved as `FOLLOW_DEFAULT`), then, set on its own, Off, a poll at each preset — each saying it scans the whole
  * table at that interval, a big table's its cost —, or Live (replication), chosen only when `live.allowed` (every check
  * passes), else shown disabled with each failing check in the server's words and the SQL that fixes it; what Live keeps
  * on the database said plainly. `c`: the answer of `GET api/tables/<table>/sync` ({ table, failure } when refused, null
@@ -493,11 +529,27 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
       `<p class="pop-actions">${sendButton(q.yes, "Saving…", { saveSync: t.table, sync: ask }, "primary small", { busy: saving })} ${button("Back", { backSync: "" }, "small", { disabled: saving })} ${cancel}</p>`;
   }
   const now = c.sync?.value ?? "off";
-  // the one ticked: what the person ticked (`picked`, kept by the page across a rewrite), else its sync now
-  const ticked = picked ?? now;
+  // THE SYNC FOR ALL TABLES (issue 1217): "Same as all tables" is the current choice while the table has no sync: of its
+  // own, and each other choice only while it is the table's own (Off then means off for this table, whatever the sync
+  // for all tables is). An older run says no `default`: no such choice, and the current one is its sync now
+  const all = c.default ?? null;
+  const current = all !== null && c.sync?.from !== "entry" ? FOLLOW_DEFAULT : now;
+  // the one ticked: what the person ticked (`picked`, kept by the page across a rewrite), else the current one
+  const ticked = picked ?? current;
   const radio = (value, label, what, { disabled = false, extra = "" } = {}) =>
     `<label class="choice${disabled ? " disabled" : ""}"><input type="radio" name="sync" value="${esc(value)}"${value === ticked ? " checked" : ""}${disabled ? " disabled" : ""}> ` +
-    `<span class="choice-body"><span><span class="choice-label">${esc(label)}</span>${value === now ? ` <span class="dim">(current)</span>` : ""}</span><span class="choice-what">${esc(what)}</span>${extra}</span></label>`;
+    `<span class="choice-body"><span><span class="choice-label">${esc(label)}</span>${value === current ? ` <span class="dim">(current)</span>` : ""}</span><span class="choice-what">${esc(what)}</span>${extra}</span></label>`;
+  // Same as all tables, greyed out when the sync for all tables is Live and this table cannot be kept Live, with why
+  const refusedLive = c.live.checks.filter((x) => x.state === "refused");
+  const sameBlocked = all !== null && all.value === "replication" && !c.live.allowed && current !== FOLLOW_DEFAULT;
+  const allSeconds = all === null ? null : pollSeconds(all.value);
+  const allCost = all !== null && allSeconds !== null ? pollCostLine({ seconds: allSeconds, cost: all.cost }) : null;
+  const same = all === null ? "" : radio(FOLLOW_DEFAULT, `Same as all tables, now ${syncWords(all.value)}`,
+    "Follows the sync set for all tables at the top of the sources file. When that changes, this table changes with it.",
+    { disabled: sameBlocked,
+      extra: sameBlocked ? `<span class="choice-cost high">${esc(`Not available: the sync for all tables is Live, and ${name} can't be kept Live (${refusedLive.map((x) => x.name).join(", ")}). The checks below say why.`)}</span>`
+        : allCost ? `<span class="choice-cost${all.cost.busyPercent >= 10 ? " high" : ""}">${esc(allCost)}</span>` : "" });
+  const own = all === null ? "" : `<p class="choice-own">Or set this table on its own:</p>`;
   // a big table's cost: what every interval shares once, over the choices; each interval's own share under it
   const lead = pollCostLead(c);
   const polls = c.polls.map((p) => {
@@ -506,7 +558,7 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
       { extra: line ? `<span class="choice-cost${p.cost.busyPercent >= 10 ? " high" : ""}">${esc(line)}</span>` : "" });
   });
   // its sync now, written in the sources file at an interval the page does not offer: kept as a choice of its own
-  const other = now.startsWith("poll ") && !c.polls.some((p) => p.sync === now)
+  const other = current === now && now.startsWith("poll ") && !c.polls.some((p) => p.sync === now)
     ? [radio(now, syncWords(now), "Scans the whole table on your database at the interval set in the sources file.")] : [];
   const refused = c.live.checks.filter((x) => x.state === "refused"), warned = c.live.checks.filter((x) => x.state === "warn"), passed = c.live.checks.filter((x) => x.state === "ok");
   const live = radio("replication", "Live (replication)", "Changes stream from your database's change log. No scans.", { disabled: !c.live.allowed });
@@ -516,9 +568,144 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
   return `<form class="pick syncpick" data-sync-form="${esc(t.table)}" autocomplete="off">` +
     `<fieldset><legend>How Mason keeps ${esc(name)} up to date after its first sync</legend>` +
     (lead ? `<p class="note poll-lead">${esc(lead)}</p>` : "") +
-    `<div class="radios">${radio("off", "Off", "Synced once. After that, only when you press Sync now.") + [...polls, ...other].join("") + live}</div>` +
+    `<div class="radios">${same + own + radio("off", "Off", "Synced once. After that, only when you press Sync now.") + [...polls, ...other].join("") + live}</div>` +
     `<p class="note live-slot">${esc(LIVE_SLOT_WORDS)}</p>${checks}</fieldset>` +
     `${sendButton("Save", "Saving…", {}, "primary small", { busy: saving, submit: true })} ${cancel}</form>`;
+}
+
+// ------------------------------------------------------------------ the sync for all tables (issue 1218)
+
+/** Where the sync for all tables is read and saved (src/cli/run-server.ts `/api/sync-all`): with no `sync`, the choices
+ *  (the sync now, the tables with their own, the polls offered); with one, what saving it would do to each table. */
+export const syncAllPath = (o = null) => o === null ? "api/sync-all"
+  : `api/sync-all?${[`sync=${encodeURIComponent(o.sync)}`, ...(o.switchOwn ? ["switchOwn=1"] : []), ...(o.big ?? []).map((t) => `big=${encodeURIComponent(t)}`)].join("&")}`;
+/** `POST /api/sync-all`'s body: the sync, whether the tables with their own switch too, the big tables ticked. */
+export const syncAllBody = (o) => ({ sync: o.sync, switchOwn: o.switchOwn === true, big: [...(o.big ?? [])] });
+/** The control's element, and its popovers' anchor. */
+export const SYNC_ALL_ID = "sync-all";
+/** At most this many tables are listed by name before saving; the rest are counted (a page of 800 tables stays short). */
+export const SYNC_ALL_LISTED = 50;
+
+/** "1 table" / "3 tables". */
+const tablesCount = (k) => `${n(k)} ${k === 1 ? "table" : "tables"}`;
+
+/**
+ * THE "SYNC FOR ALL TABLES" LINE, over the Added list: the sync every table follows unless its entry says its own (`/api/state`
+ * `source.sync`), the button that opens its choice, and how many tables have their own. Where the page may not edit the
+ * sources file, the same words with no button, dim, its title the reason. Nothing before the state says it.
+ */
+export function renderSyncAllLine(s, readOnly, open = false) {
+  const all = s.source?.sync;
+  if (!all) return "";
+  const own = all.own ?? 0;
+  // read-only: the words alone, dim, the reason their title (as the Sync column's), never a button that could only fail
+  const ctl = readOnly !== null
+    ? `<span class="syncnow dim" id="${SYNC_ALL_ID}" title="${esc(readOnly)}">${esc(syncWords(all.default))}</span>`
+    : button(syncWords(all.default), { chooseSyncAll: "" }, "small link syncnow", { id: SYNC_ALL_ID, expanded: open, title: "Choose how Mason keeps every table up to date" });
+  // on a read-only page nothing changes, so it says only how many have their own (never "which they keep")
+  const ownWords = `${tablesCount(own)} ${own === 1 ? "has its" : "have their"} own sync${readOnly !== null ? "" : `, which ${own === 1 ? "it keeps" : "they keep"}`}.`;
+  return `<p class="sync-all"><span class="sync-all-label">Sync for all tables:</span> ${ctl}` +
+    `${own ? ` <span class="dim">${esc(ownWords)}</span>` : ""}</p>`;
+}
+
+/** What reading a table once costs, in the page's words: "Mason reads it once right away: a scan of the whole table on
+ *  your database, about 12 seconds (a rough guess, …)." From the plan's `firstPoll` (`pollLoad`). */
+const firstReadWords = (l) => l ? `Mason reads it once right away, a scan of the whole table on your database: ${scanWords(l.scanSeconds)} (${BASIS_WORDS[l.basis] ?? "estimated"}).`
+  : "Mason reads it once right away, a scan of the whole table on your database.";
+
+/** One table whose sync changes, as the list before saving says it: its name, its sync now and after, its size, and what
+ *  reading it right away costs. */
+function changeLine(x) {
+  const size = [x.rows !== null ? `about ${n(x.rows)} rows` : "", x.bytes !== null ? bytesText(x.bytes) : ""].filter(Boolean).join(", ");
+  return `<li><code class="name">${nameBreaks(x.table)}</code> ${esc(`${syncWords(x.now.value)} → ${syncWords(x.after.value)}${x.after.from === "entry" ? " for this table only" : ""}.`)}` +
+    `${size ? ` <span class="dim">${esc(`${size[0].toUpperCase()}${size.slice(1)}.`)}</span>` : ""} <span class="dim">${esc(firstReadWords(x.firstPoll))}</span></li>`;
+}
+
+/**
+ * THE SYNC FOR ALL TABLES' DIALOG (a popover beside its line, `pop`), in two steps:
+ * - CHOOSE (`c`: `GET api/sync-all`'s choices): Off, a poll preset or Live (replication), the current one marked, and —
+ *   when tables have a sync of their own — a box to switch them too, not ticked. Live is greyed out while one of the
+ *   database's own checks refuses it (`c.live`), each with its reason and fix as a table's Sync choice says them, but
+ *   never when it is the sync now, which stays ticked (issue 1219);
+ * - REVIEW (`plan`: `GET api/sync-all?sync=…`'s answer), before anything is saved: every table whose sync changes, with
+ *   its size and what reading it right away costs (each changed table is read once at once), every big table a poll
+ *   would scan, each with its cost and a box: it keeps its sync unless ticked, and for Live every table that can't use
+ *   it, each with its reasons and the SQL that fixes them, which keeps its sync. Save, Back or Cancel.
+ * `ui`: `{ picked, switchOwn, big, step, saving }`, the page's own state of it.
+ */
+export function renderSyncAll(c, plan, ui = {}) {
+  const { picked = null, switchOwn = false, big = [], step = "choose", saving = false } = ui;
+  const cancel = button("Cancel", { cancelSyncAll: "", popClose: "" }, "small", { disabled: saving });
+  if (c === null) return `<p class="dim">Reading the sync for all tables…</p>${cancel}`;
+  if ("failure" in c) return `${renderFailure(c.failure)}${cancel}`;
+  if (step === "review") {
+    const back = button("Back", { backSyncAll: "" }, "small", { disabled: saving });
+    if (plan === null) return `<p class="dim">Reading what it changes…</p><p class="pop-actions">${back} ${cancel}</p>`;
+    if ("failure" in plan) return `${renderFailure(plan.failure)}<p class="pop-actions">${back} ${cancel}</p>`;
+    const changed = plan.tables.filter((x) => !x.kept && x.now.value !== x.after.value);
+    const bigs = plan.tables.filter((x) => x.big);
+    const listed = changed.slice(0, SYNC_ALL_LISTED);
+    const lead = changed.length
+      ? `<p class="note">${esc(`Saving changes the sync of ${tablesCount(changed.length)}. Mason reads each of them once right away, which scans the whole table on your database.`)}</p>` +
+        `<ul class="sync-all-changes">${listed.map(changeLine).join("")}</ul>` +
+        (changed.length > listed.length ? `<p class="dim">${esc(`And ${n(changed.length - listed.length)} more ${changed.length - listed.length === 1 ? "table" : "tables"}.`)}</p>` : "")
+      : `<p class="note">No table's sync changes now. Tables you add later follow it.</p>`;
+    const bigPart = bigs.length ? `<fieldset class="sync-all-big"><legend>${esc(`${bigs.length === 1 ? "This table has" : "These tables have"} more than 1,000,000 rows`)}</legend>` +
+      `<p class="note">${esc(`Each poll scans the whole table on your database. ${bigs.length === 1 ? "It keeps" : "Each keeps"} the sync it has, on its own, unless you tick it.`)}</p>` +
+      bigs.map((x) => {
+        const cost = x.cost ? pollCostLine({ seconds: pollSeconds(plan.sync), cost: x.cost }) : null;
+        const scan = x.cost ? `About ${n(x.cost.rows)} rows, ${scanWords(x.cost.scanSeconds)} a scan (${BASIS_WORDS[x.cost.basis] ?? "estimated"}).` : "";
+        return `<label class="choice"><input type="checkbox" name="big" value="${esc(x.table)}"${big.includes(x.table) ? " checked" : ""}${saving ? " disabled" : ""}> ` +
+          `<span class="choice-body"><span><code class="name">${nameBreaks(x.table)}</code> <span class="dim">${esc(`now ${syncWords(x.now.value)}`)}</span></span>` +
+          `${scan ? `<span class="choice-what">${esc(scan)}</span>` : ""}${cost ? `<span class="choice-cost${x.cost.busyPercent >= 10 ? " high" : ""}">${esc(`${syncWords(plan.sync)}: ${cost}`)}</span>` : ""}</span></label>`;
+      }).join("") + `</fieldset>` : "";
+    // LIVE (issue 1219): each table that can't use it keeps its sync, listed with its reasons and the SQL that fixes them
+    const cannot = plan.tables.filter((x) => x.cannotLive);
+    const cannotPart = cannot.length ? `<div class="sync-all-cannot"><p class="note">${esc(`${cannot.length === 1 ? "This table can't" : `These ${n(cannot.length)} tables can't`} use Live. ` +
+      `${cannot.length === 1 ? "It keeps" : "Each keeps"} the sync it has, on its own.`)}</p>` +
+      `<ul class="sync-all-changes">${cannot.slice(0, SYNC_ALL_LISTED).map((x) => `<li><code class="name">${nameBreaks(x.table)}</code> ${esc(`Keeps ${syncWords(x.now.value)}.`)}` +
+        `<ul class="checks">${x.cannotLive.map(checkLine).join("")}</ul></li>`).join("")}</ul>` +
+      (cannot.length > SYNC_ALL_LISTED ? `<p class="dim">${esc(`And ${n(cannot.length - SYNC_ALL_LISTED)} more ${cannot.length - SYNC_ALL_LISTED === 1 ? "table" : "tables"}.`)}</p>` : "") + `</div>` : "";
+    // the database's warnings (no WAL cap), and what Live keeps on the database
+    const warned = (plan.live ?? []).filter((x) => x.state === "warn");
+    const livePart = plan.live ? `${warned.length ? `<ul class="checks">${warned.map(checkLine).join("")}</ul>` : ""}<p class="note live-slot">${esc(LIVE_SLOT_WORDS)}</p>` : "";
+    return `<form class="pick syncpick sync-all-review" data-sync-all-review="" autocomplete="off">` +
+      `<p class="asks">${esc(`Set the sync for all tables to ${syncWords(plan.sync)}?`)}</p>${lead}${bigPart}${cannotPart}${livePart}` +
+      `<p class="pop-actions">${sendButton("Save", "Saving…", {}, "primary small", { busy: saving, submit: true })} ${back} ${cancel}</p></form>`;
+  }
+  const now = c.now.value;
+  const ticked = picked ?? now;
+  const radio = (value, label, what, disabled = false) => `<label class="choice${disabled ? " disabled" : ""}"><input type="radio" name="sync" value="${esc(value)}"${value === ticked ? " checked" : ""}${disabled ? " disabled" : ""}> ` +
+    `<span class="choice-body"><span><span class="choice-label">${esc(label)}</span>${value === now ? ` <span class="dim">(current)</span>` : ""}</span><span class="choice-what">${esc(what)}</span></span></label>`;
+  const polls = c.polls.map((p) => radio(p, syncWords(p), `Scans each table on your database every ${intervalWords(pollSeconds(p))}.`));
+  // the sync now, at an interval the page does not offer: kept as a choice of its own
+  const other = now.startsWith("poll ") && !c.polls.includes(now) ? [radio(now, syncWords(now), "Scans each table on your database at the interval set in the sources file.")] : [];
+  const own = c.own.length ? `<label class="choice own-too"><input type="checkbox" name="switchOwn" value="1"${switchOwn ? " checked" : ""}> ` +
+    `<span class="choice-body"><span class="choice-label">${esc(`Also switch the ${tablesCount(c.own.length)} with ${c.own.length === 1 ? "its" : "their"} own sync`)}</span>` +
+    `<span class="choice-what">${esc(`${c.own.slice(0, 10).map(entryName).join(", ")}${c.own.length > 10 ? `, and ${n(c.own.length - 10)} more` : ""}. Left unticked, ${c.own.length === 1 ? "it keeps its" : "they keep their"} own sync.`)}</span></span></label>` : "";
+  // LIVE (issue 1219): greyed out while one of the database's own checks refuses it, unless it is the sync now
+  const refused = (c.live?.checks ?? []).filter((x) => x.state === "refused");
+  const live = c.live ? radio("replication", "Live (replication)", "Changes stream from your database's change log. No scans.", !c.live.allowed && now !== "replication") : "";
+  const liveNo = c.live && !c.live.allowed ? `<p class="live-no">Live cannot be chosen: ${esc(refused.map((x) => x.name).join(", "))}.</p><ul class="checks">${refused.map(checkLine).join("")}</ul>` : "";
+  return `<form class="pick syncpick sync-all-choose" data-sync-all-form="" autocomplete="off">` +
+    `<fieldset><legend>How Mason keeps every table up to date after its first sync</legend>` +
+    `<p class="note">Tables follow this sync unless they have their own.</p>` +
+    `<div class="radios">${radio("off", "Off", "Synced once. After that, only when you press Sync now.") + [...polls, ...other].join("") + live}</div>` +
+    `${c.live ? `<p class="note live-slot">${esc(LIVE_SLOT_WORDS)}</p>${liveNo}` : ""}${own}</fieldset>` +
+    `${button("Review changes", {}, "primary small", { submit: true })} ${cancel}</form>`;
+}
+
+/** What saving the sync for all tables did, said beside its line: the sync now, and how many tables' sync changed. */
+export function renderSyncAllSaved(b) {
+  const changed = b.tables.filter((x) => !x.kept && x.now.value !== x.after.value).length;
+  const head = b.already ? `Nothing changed: the sync for all tables is ${syncWords(b.sync)} already.` : `Saved the sync for all tables: ${syncWords(b.sync)}.`;
+  const kept = b.tables.filter((x) => x.kept && x.big).length;
+  const noLive = b.tables.filter((x) => x.cannotLive).length;
+  const notes = b.already ? [] : [changed ? `The sync of ${tablesCount(changed)} changed. Mason reads each of them once now.` : "No table's sync changed. Tables you add later follow it.",
+    ...(kept ? [`${tablesCount(kept)} with more than 1,000,000 rows kept ${kept === 1 ? "its" : "their"} sync, on ${kept === 1 ? "its" : "their"} own.`] : []),
+    ...(noLive ? [`${tablesCount(noLive)} that can't use Live kept ${noLive === 1 ? "its" : "their"} sync, on ${noLive === 1 ? "its" : "their"} own.`] : [])];
+  return `<div class="done"><p class="headline">${esc(head)}</p>${notes.map((x) => `<p class="note">${esc(x)}</p>`).join("")}` +
+    `${button("Dismiss", { dismissSyncAll: "", popClose: "" }, "small")}</div>`;
 }
 
 /** The cards over the list: the tables added of all, those synced, those failed and the copies' rows (`/api/state`
@@ -593,7 +780,7 @@ export function sizeCellOf(sizes) {
  */
 export function renderTables(s, ui = {}) {
   const { removing = null, choosing = null, columns = null, outcome = null, ticked = null, filter = "", failed = false, sizes, syncing = [], adding = [], shares = new Map(), before = new Map(), synced = null, open = () => false, limit = TABLE_ROWS, order = null,
-    syncOpen = null, syncChoice = null, syncAsk = null, syncPicked = null, savingColumns = null, sending = () => false } = ui;
+    syncOpen = null, syncChoice = null, syncAsk = null, syncPicked = null, savingColumns = null, sending = () => false, syncAll = null } = ui;
   const now = ui.now ?? Date.now();
   // WHETHER A ROW'S ACTION IS BEING SENT (`ctx.sending`, by its key: `add:`, `sync:`, `columns:`, `remove:`, `syncsave:`
   // and the table), so its control says so, disabled, in its room; `adding`, `syncing` and `savingColumns` say the same
@@ -681,12 +868,18 @@ export function renderTables(s, ui = {}) {
     // the column the header says Sync, so the words alone ("Off"); in the note, where the column gave way, "Sync: Off"
     const keptNow = keptSync(t);
     const syncText = keptNow === null ? null : syncWords(keptNow);
+    // where it comes from (issue 1217): "all tables" or "this table only" — in the column a line of its own under the words,
+    // a comma before it said to a screen reader alone; in the note after a comma (the review of PR 1224: no brackets
+    // beside "Live (replication)", and short enough to keep a row two lines tall)
+    // (no brackets: "Live (replication)" has its own)
+    const from = syncText === null ? null : syncFrom(t);
     const syncCtl = (inNote) => {
       // read-only, a sync the run does not say is not shown: there is no button to label
       if (!t.added || adding_ || (readOnly !== null && syncText === null)) return "";
       const words = inNote ? (syncText === null ? "Sync…" : `Sync: ${syncText}`) : syncText ?? "Choose…";
-      return readOnly !== null ? `<span class="syncnow dim" title="${esc(readOnly)}">${esc(words)}</span>`
-        : `<button type="button" class="small link syncnow" id="${esc(inNote ? syncNoteId(t.table) : syncId(t.table))}" data-choose-sync="${esc(t.table)}"${syncOpen === t.table ? ` aria-expanded="true"` : ""} title="${esc(`Choose how Mason keeps ${name} current`)}">${esc(words)}</button>`;
+      const label = `${esc(words)}${from === null ? "" : inNote ? `<span class="sync-from">, ${esc(from)}</span>` : `<span class="sync-from"><span class="sr">, </span>${esc(from)}</span>`}`;
+      return readOnly !== null ? `<span class="syncnow dim" title="${esc(readOnly)}">${label}</span>`
+        : `<button type="button" class="small link syncnow" id="${esc(inNote ? syncNoteId(t.table) : syncId(t.table))}" data-choose-sync="${esc(t.table)}"${syncOpen === t.table ? ` aria-expanded="true"` : ""} title="${esc(`Choose how Mason keeps ${name} current`)}">${label}</button>`;
     };
     // ITS COLUMNS, in its Columns column: which it syncs in a few words (`columnsSummary`), the button that opens its
     // column form where the page may edit the sources file; read-only, the words alone
@@ -784,9 +977,18 @@ export function renderTables(s, ui = {}) {
     : `<p class="dim">No table that is not added has “${esc(term)}” in its name.</p>`;
   const otherHtml = failed && !otherShown.length || otherShown.length && !otherWritten.length ? ""
     : heading("Not added", otherShown.length) + (otherWritten.length ? list(otherWritten, true) : otherNone);
+  // THE SYNC FOR ALL TABLES (issue 1218): its line over Added, its dialog and what saving it did beside it
+  const allLine = renderSyncAllLine(s, readOnly, syncAll?.open === true && readOnly === null);
+  if (syncAll?.open && readOnly === null && allLine) {
+    pops.push(pop(SYNC_ALL_ID, renderSyncAll(syncAll.choice ?? null, syncAll.plan ?? null, { picked: syncAll.picked ?? null, switchOwn: syncAll.switchOwn === true,
+      big: syncAll.big ?? [], step: syncAll.step ?? "choose", saving: sending("syncall:") }), { kind: "dialog", label: "Sync for all tables" }));
+  } else if (syncAll?.outcome && allLine) {
+    pops.push(pop(SYNC_ALL_ID, "failure" in syncAll.outcome ? `${renderFailure(syncAll.outcome.failure)}<p class="pop-actions">${button("Dismiss", { dismissSyncAll: "", popClose: "" }, "small")}</p>`
+      : renderSyncAllSaved(syncAll.outcome.saved)));
+  }
   return stray + (viewOnly !== null ? readOnlyLine("Tables are not added, removed or synced", viewOnly)
     : readOnly === null ? "" : `<p class="count">You can't add or remove tables from this page. ${esc(readOnly)}${deployLink(s.sourcesReadOnlyKind, s.pageDeployDocs)}</p>`) +
-    matching + addedHtml + otherHtml + pops.join("") + moreRows("tables", Math.min(limit, shown), shown, TABLE_ROWS) + sizesFailed +
+    allLine + matching + addedHtml + otherHtml + pops.join("") + moreRows("tables", Math.min(limit, shown), shown, TABLE_ROWS) + sizesFailed +
     (added ? `<p class="dim">A synced table's size is measured every 10 minutes, once its rows are written to disk.</p>` : "");
 }
 
@@ -834,6 +1036,10 @@ export const page = {
       // choice whose question is asked before it is saved, and the read in flight: ONE at a time for the page, never on
       // a timer — each is a connection to the database
       syncOpen: null, syncChoice: null, syncAsk: null, syncRead: null, syncPicked: null, heldNow: null,
+      // THE SYNC FOR ALL TABLES' DIALOG (issue 1218): open or not, its choices (`GET api/sync-all`), the sync ticked,
+      // whether the tables with their own switch too, the big tables ticked, the step, what saving it would do (the
+      // plan, read again at each change of the ticks), and what saving did — beside its line until dismissed
+      syncAll: { open: false, choice: null, picked: null, switchOwn: false, big: [], step: "choose", plan: null, outcome: null },
       // whether the table whose form is open was added when it opened (its column form, issue 884: else Columns…, its
       // add); what is being sent is the shell's (`ctx.sending`)
       choosingAdded: false };
@@ -853,7 +1059,7 @@ export const page = {
     // refresh in between (its rows and its added marks may be minutes old) — and is written from the latest state again
     // once they Add, Cancel or confirm.
     const hold = () => {
-      const held = m.choosing !== null || m.removing !== null || m.syncOpen !== null;
+      const held = m.choosing !== null || m.removing !== null || m.syncOpen !== null || m.syncAll.open;
       m.heldFilter = held ? m.held === null ? m.filter : m.heldFilter : null;
       m.heldFailed = held ? m.held === null ? m.failed : m.heldFailed : null;
       m.held = held ? m.held ?? state() : null;
@@ -871,7 +1077,7 @@ export const page = {
       for (const id of [...m.watching]) if (!syncs.has(id)) m.watching.delete(id);
       for (const y of syncs.values()) {
         if (y.state === "syncing") { m.watching.add(y.id); continue; }
-        if (!m.watching.has(y.id) || m.choosing !== null || m.removing !== null || m.syncOpen !== null) continue;
+        if (!m.watching.has(y.id) || m.choosing !== null || m.removing !== null || m.syncOpen !== null || m.syncAll.open) continue;
         m.watching.delete(y.id);
         const table = y.tables.find((x) => s.tables.some((t) => t.table === x)) ?? y.tables[0];
         m.outcome = null;
@@ -954,6 +1160,40 @@ export const page = {
         } });
         return "body" in r;
       },
+      /** Open the sync for all tables' choice: the sync now, the tables with their own and the polls, read now. */
+      async chooseSyncAll() {
+        m.syncAll = { open: true, choice: null, picked: null, switchOwn: false, big: [], step: "choose", plan: null, outcome: null };
+        m.choosing = null; m.removing = null; m.syncOpen = null; m.outcome = null; m.synced = null; hold();
+        const r = await ctx.ask(syncAllPath());
+        if (!m.syncAll.open) return false;
+        m.syncAll.choice = "failure" in r ? { failure: r.failure } : r.body;
+        return true;
+      },
+      /** What saving it would do, read for the choice as it stands (the sync, the tables with their own, the big ticked):
+       *  the review step. A read begun before the ticks changed is not this review's. */
+      async reviewSyncAll() {
+        const a = m.syncAll;
+        if (!a.open || a.choice === null || "failure" in a.choice) return false;
+        const asked = { sync: a.picked ?? a.choice.now.value, switchOwn: a.switchOwn, big: [...a.big] };
+        a.step = "review"; a.plan = null; a.asked = asked;
+        const r = await ctx.ask(syncAllPath(asked));
+        if (!m.syncAll.open || m.syncAll.asked !== asked) return false;
+        m.syncAll.plan = "failure" in r ? { failure: r.failure } : r.body;
+        return true;
+      },
+      backSyncAll() { m.syncAll.step = "choose"; m.syncAll.plan = null; m.syncAll.big = []; },
+      cancelSyncAll() { m.syncAll = { ...m.syncAll, open: false, choice: null, plan: null, step: "choose" }; hold(); },
+      /** Save it (`POST api/sync-all`, the one writer of the sources file): the answer beside its line, then the state. */
+      async saveSyncAll() {
+        const a = m.syncAll;
+        if (!a.open || a.step !== "review" || a.plan === null || "failure" in a.plan || !a.asked) return false;
+        const r = await ctx.send("syncall:", "api/sync-all", json("POST", syncAllBody(a.asked)), { refresh: ["api/state"], onAnswer: (r) => {
+          m.syncAll = { open: false, choice: null, picked: null, switchOwn: false, big: [], step: "choose", plan: null, outcome: "failure" in r ? { failure: r.failure } : { saved: r.body } };
+          hold();
+        } });
+        return "body" in r;
+      },
+      dismissSyncAll() { m.syncAll.outcome = null; },
       askRemoveTable(table) { m.removing = table; m.choosing = null; m.syncOpen = null; m.outcome = null; m.synced = null; hold(); },
       cancelRemoveTable() { m.removing = null; hold(); },
       /** Remove a table (`mason remove`), once asked: the answer beside its actions, then the state read again. */
@@ -992,7 +1232,7 @@ export const page = {
       },
       dismissSynced() { m.synced = null; },
       /** Escape with no question open: the answer or refusal beside a row goes, as its Dismiss does */
-      dismissAnswer() { m.outcome = null; m.synced = null; },
+      dismissAnswer() { m.outcome = null; m.synced = null; m.syncAll.outcome = null; },
       /** The search box's text: kept here, so every poll writes the lists filtered by it. */
       filterTables(text) { m.filter = text; m.limit = TABLE_ROWS; layOut(); },
       /** Failed only, beside it: the failed tables alone (true), or every table (anything else). */
@@ -1027,7 +1267,7 @@ export const page = {
           "tables-cards": latest ? renderTablesCards(latest) : "",
           tables: s ? renderTables(s, { removing: m.removing, choosing: m.choosing, columns: m.columns, outcome: m.outcome, ticked: m.ticked, now: m.heldNow ?? ctx.now().getTime(),
             filter: m.held ? m.heldFilter : m.filter, failed: m.held ? m.heldFailed : m.failed, sending: ctx.sending, shares: monotone.of(latest ?? s), before: monotone.before, synced: m.synced, open: opened.has, limit: m.limit, order: m.order,
-            syncOpen: m.syncOpen, syncChoice: m.syncChoice, syncAsk: m.syncAsk, syncPicked: m.syncPicked,
+            syncOpen: m.syncOpen, syncChoice: m.syncChoice, syncAsk: m.syncAsk, syncPicked: m.syncPicked, syncAll: m.syncAll,
             sizes: sizes === undefined ? undefined : sizes.failure ? { failure: sizes.failure } : sizes.body }) : "",
         };
       },
@@ -1036,6 +1276,13 @@ export const page = {
         // values of the boxes ticked, in the page's order)
         // a table's Sync choice: the one choice ticked
         if (form.dataset?.syncForm !== undefined) return actions.chooseSyncValue(form.dataset.syncForm, new FormData(form).get("sync"));
+        // the sync for all tables: its choice reviewed, then saved
+        if (form.dataset?.syncAllForm !== undefined) {
+          const f = new FormData(form);
+          m.syncAll.picked = f.get("sync") ?? m.syncAll.picked; m.syncAll.switchOwn = f.get("switchOwn") === "1";
+          return actions.reviewSyncAll();
+        }
+        if (form.dataset?.syncAllReview !== undefined) return actions.saveSyncAll();
         if (form.dataset?.pickForm === undefined) return null;
         const table = form.dataset.pickForm, saving = m.choosingAdded && table === m.choosing;
         const f = new FormData(form);
@@ -1077,14 +1324,29 @@ export const page = {
         if (d.cancelSync !== undefined) return actions.cancelSync() ?? true;
         if (d.backSync !== undefined) return actions.backSync() ?? true;
         if (d.saveSync !== undefined) return actions.saveSync(d.saveSync, d.sync);
+        if (d.chooseSyncAll !== undefined) return actions.chooseSyncAll();
+        if (d.cancelSyncAll !== undefined) return actions.cancelSyncAll() ?? true;
+        if (d.backSyncAll !== undefined) return actions.backSyncAll() ?? true;
+        if (d.dismissSyncAll !== undefined) return actions.dismissSyncAll() ?? true;
         return null;
       },
       toggle: (target) => opened.toggle(target),
       /** Escape with no question or form open: the answer beside a row goes (null: none is shown) */
-      dismiss() { if (m.outcome === null && m.synced === null) return null; actions.dismissAnswer(); return true; },
+      dismiss() { if (m.outcome === null && m.synced === null && m.syncAll.outcome === null) return null; actions.dismissAnswer(); return true; },
       input(target) {
         // a choice ticked in an open Sync choice: kept, so a rewrite of the part writes it as ticked (nothing to paint now)
         if (target.name === "sync" && target.form?.dataset?.syncForm === m.syncOpen) { m.syncPicked = target.value; return null; }
+        // the sync for all tables' choice: kept as ticked; a big table ticked or not, what saving does read again
+        if (target.form?.dataset?.syncAllForm !== undefined) {
+          if (target.name === "sync") m.syncAll.picked = target.value;
+          if (target.name === "switchOwn") m.syncAll.switchOwn = target.checked === true;
+          return null;
+        }
+        if (target.name === "big" && target.form?.dataset?.syncAllReview !== undefined) {
+          const big = m.syncAll.big.filter((t) => t !== target.value);
+          m.syncAll.big = target.checked === true ? [...big, target.value] : big;
+          return actions.reviewSyncAll();
+        }
         if (target.id === "tables-failed") return actions.failedOnly(target.checked === true) ?? true;
         if (target.id !== "tables-filter") return null;
         return actions.filterTables(target.value) ?? true;

@@ -895,21 +895,25 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
       replicationChecked = true;
       return null;
     },
-    // the database's checks for one table's logical replication, as the web page's Sync choice shows them and its save
-    // reads them again (src/cli/sync-choice.ts): read-only, over one connection, closed. What cannot be read is a
-    // refused check, never Live allowed; the database's address and user are never in what it answers
-    liveChecks: async (t, columns) => {
+    // the database's checks for some tables' logical replication, as the web page's Sync choice and its Sync for all
+    // tables show them and their saves read them again (src/cli/sync-choice.ts): read-only, in one pass over one
+    // connection, closed. What cannot be read is a refused check of the database, never Live allowed; the database's
+    // address and user are never in what it answers
+    liveChecks: async (asked) => {
       const file = sources.file;
       const shown = shownPath(project.root, (file ?? src).file);
-      const demo = demoChangesRefusal(cfg, { sync: { mode: "replication" }, tables: [{ name: entryName(t.source), table: t.source, columns: null, exclude: [], key: null, sync: null }] }, shown);
-      if (demo !== null) return [{ name: "database", state: "refused", detail: `${demo.message}: ${demo.why ?? ""}`.replace(/: $/, "") }];
+      const refused = (detail: string) => ({ database: [{ name: "database", state: "refused" as const, detail }], tables: new Map() });
+      // the demo database is polled only, whichever tables are asked (none: the Sync for all tables of a file with none)
+      const named = asked.length ? asked.map(({ table: t }) => t.source) : (file?.tables ?? []).map((e) => e.table);
+      const demo = demoChangesRefusal(cfg, { sync: { mode: "replication" }, tables: (named.length ? named : ["every table"]).map((t) => ({ name: entryName(t), table: t, columns: null, exclude: [], key: null, sync: null })) }, shown);
+      if (demo !== null) return refused(`${demo.message}: ${demo.why ?? ""}`.replace(/: $/, ""));
       const c = await connectSource(source);
-      if ("failure" in c) return [{ name: "database", state: "refused", detail: "Mason could not connect to the database to read its checks now: mason doctor says why" }];
+      if ("failure" in c) return refused("Mason could not connect to the database to read its checks now: mason doctor says why");
       try {
         // bounded once connected, and the limit ends with the checks (boundedLiveChecks)
-        return await boundedLiveChecks(c.pg, t, { repl, streaming: sync.streams(), columns, shown }, (m) => say(`  the database's checks: ${m}`));
+        return await boundedLiveChecks(c.pg, asked, { repl, streaming: sync.streams(), shown }, (m) => say(`  the database's checks: ${m}`));
       }
-      catch (e) { return [{ name: "database", state: "refused", detail: `the database's checks could not be read: ${(e as Error).message}` }]; }
+      catch (e) { return refused(`the database's checks could not be read: ${(e as Error).message}`); }
       finally { c.pg.close(); }
     },
     log: (m) => say(`  ${m}`),

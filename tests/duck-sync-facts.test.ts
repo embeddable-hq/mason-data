@@ -204,6 +204,7 @@ test("the changes a catch-up held, replayed after its poll, are written but are 
     const s = sync as unknown as {
       behind: Map<string, { why: string }>; held: Map<string, TableChanges>; rebuilderLane: unknown; streamFailures: number;
       poll: (lane: unknown, tables: readonly AddedTable[]) => Promise<unknown[]>; catchUp: (t: AddedTable) => Promise<unknown>;
+      writersOverNow: (t: AddedTable, mark: { why: string }) => Promise<boolean>;
     };
     const applied = async (): Promise<number> => Number((await store.writer.runAndReadAll(`SELECT epoch_ms(applied_at) FROM ${MASON_SCHEMA}.stream_state`)).getRowsJS()[0]![0]);
     const before = { synced: JSON.stringify(st().synced), applied: await applied() };
@@ -213,6 +214,8 @@ test("the changes a catch-up held, replayed after its poll, are written but are 
     s.held.set("public.t", batch({ 11: "held", 1: null }).get("public.t")!);
     s.rebuilderLane = { conn: store.writer, inFlight: false };
     s.poll = async () => [{ source: "public.t" }];
+    // no transaction writes it on the database (issue 1212's read, which reaches the source)
+    s.writersOverNow = async () => true;
     s.streamFailures = 3;
     await s.catchUp(T);
     assert.deepEqual(await rows(), [10, 10, 10], "the held changes are written, and counted");

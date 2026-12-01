@@ -304,6 +304,10 @@ test("mason status and wait in replication mode say where the stream is: its pos
         catchUp: { phase: "polling", from: "2026-10-26T11:58:02.000Z", startedAt: "2026-10-26T12:00:07.000Z", held: 12, retryAt: null }, applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
       { table: "public.events", state: "left-out", why: "publication app_pub does not carry public.events: ALTER PUBLICATION app_pub ADD TABLE public.events", applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
       { table: "public.big", state: "waiting", why: "it is being read whole: it joins once synced and caught up by one poll", applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
+      // its catch-up waiting for the transactions that write it (issue 1212): what it waits for, never its turn
+      { table: "shop.open", state: "catching-up", why: "a transaction that writes it is open on the database: it is caught up by one poll once it ends",
+        catchUp: { phase: "waits", waits: "a transaction that writes it is open on the database: it is caught up by one poll once it ends", from: "2026-10-26T11:58:02.000Z", startedAt: null, held: 0, retryAt: null },
+        applied: { inserts: 0, updates: 0, deletes: 0, truncates: 0 } },
     ],
   };
   // read from the module's namespace: this file loads where it is missing, and the test fails by name (scripts/fails-without.ts)
@@ -316,6 +320,7 @@ test("mason status and wait in replication mode say where the stream is: its pos
     "shop.lines     getting the changes made since 2026-10-26 11:58 UTC: reading the changes, for 3.0 s · the stream holds 12 changes of it meanwhile",
     "public.events  left out: publication app_pub does not carry public.events: ALTER PUBLICATION app_pub ADD TABLE public.events",
     "public.big     not streamed yet: it is being read whole: it joins once synced and caught up by one poll",
+    "shop.open      getting the changes made since 2026-10-26 11:58 UTC: a transaction that writes it is open on the database: it is caught up by one poll once it ends · the stream holds 0 changes of it meanwhile",
   ]);
   // a stream that failed says why and when it starts again; a database that could not be asked says so, never a lag of 0
   assert.deepEqual(streamLines({ ...stream, running: false, failure: { error: "replication: the slot is in use\nmore", retryAt: "2026-10-26T12:00:40.000Z" },
@@ -1189,6 +1194,14 @@ test("the run and the commands refuse an edit in the SAME words, Mason up or dow
       assert.match(fs.readFileSync(s.file, "utf8"), /\n {2}customers:\n {4}sync: poll 30s\n$/);
       const person = await runMason(app, ["add", "customers", "--sync", "off"], matrixEnv());
       assert.match(person.stdout, /Next:\n {2}mason status +its sync and when it was last synced: it is caught up by one poll, never synced again whole\n/);
+      // --sync default (issue 1217): its own sync: taken off through the run, as the page's Same as all tables; --json
+      // says where its sync comes from now (the file writes none: the default)
+      const back = await runMason(app, ["add", "customers", "--sync", "default", "--json"], matrixEnv());
+      assert.equal(back.code, 0, back.stdout + back.stderr);
+      assert.deepEqual((JSON.parse(back.stdout) as { added: Array<{ sync: unknown; already: boolean }> }).added.map((a) => [a.sync, a.already]), [[{ value: "off", from: "default" }, false]]);
+      assert.match(fs.readFileSync(s.file, "utf8"), /\n {2}customers: \{\}\n$/);
+      const said = await runMason(app, ["add", "customers", "--sync", "default"], matrixEnv());
+      assert.match(said.stdout, /Added public\.customers to mason\/sources\/shop\.yml: [^\n]* \(already so\)\n {4}sync: off \(the default\): /);
       const fresh = await runMason(app, ["add", "products", "--json"], matrixEnv());
       assert.equal(fresh.code, 0, fresh.stdout + fresh.stderr);
       assert.equal((JSON.parse(fresh.stdout) as { next: Array<{ command: string; what: string }> }).next[0]!.command, "mason wait", "a new table's copy begins");
@@ -1973,6 +1986,22 @@ test("mason -C <folder> runs a command as if started there; a folder missing, a 
       else assert.equal(a.stderr, `✗ mason: ${message}\n  fix   ${fix}\n\nNext:\n  ${"mason --help".padEnd(44)}  every command\n`);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(away, { recursive: true, force: true }); }
+});
+
+test("mason add --sync default, the CLI's form of the page's Same as all tables: read by the grammar /api/pick reads, said in the usage, a wrong --sync naming it (issue 1217)", async () => {
+  assert.deepEqual(commands.addSync("default"), { mode: "default" });
+  assert.deepEqual(commands.addSync("poll 30s"), { mode: "poll", every: "30s", seconds: 30 });
+  assert.equal(commands.addSync("sometimes"), "--sync \"sometimes\": sometimes is not a sync: write default (the file's, for all tables), off, poll <interval> (poll 5s, poll 5m or poll 1h) or replication");
+  // the usage: an example, the option, and what --json says after it
+  assert.match(commands.ADD.usage, /\n {4}mason add orders --sync default {21}its own sync: taken off: {2}the file's, for all tables\n/);
+  assert.match(commands.ADD.usage, /--sync <sync> {7}how it is kept current after its first sync, written on its entry: off, "poll 30s" or replication;\n {22}or default, which takes its own sync: off its entry, so it follows the file's sync: for all tables\n/);
+  assert.match(commands.ADD.usage, /after --sync\n {4}default, file or default\) \}/);
+  const root = stoppedProject("sync-default");
+  try {
+    const wrong = await runMason(root, ["add", "orders", "--sync", "sometimes", "--json"], matrixEnv());
+    assert.equal(wrong.code, 2, wrong.stdout + wrong.stderr);
+    assert.match((JSON.parse(wrong.stdout) as { error: { message: string } }).error.message, /write default \(the file's, for all tables\), off, poll <interval>/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("a list flag takes a comma list or the flag repeated, meaning the same: --columns, --include, --key, --outcome, --scope", async () => {

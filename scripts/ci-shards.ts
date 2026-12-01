@@ -51,8 +51,9 @@ export const isKind = (k: string | undefined): k is Kind => k === "unit" || k ==
  * (cli-catalog-read's `before` takes a minute). The largest of 11 runs of 26 November 2026, from 45878942817 to
  * 45908812271, main's 45892390399 and 45908604653 among them: a runner's draw moves a file's time by up to a half, and
  * a shard must fit the slow draw. cli-table-drop came later (issue 1209), and its number is its span in run 46456314621
- * (issue 1213). Only the files that matter are here: a stale number costs balance, never coverage, and a file not
- * listed counts as `REST_UNLISTED`, so a new one lands in the lightest shard. The unit shards are weighed by
+ * (issue 1213). cli-join-open came later too (issue 1212), and its number is its span in run 46460414112. Only the
+ * files that matter are here: a stale number costs balance, never coverage, and a file not listed counts as
+ * `REST_UNLISTED`, so a new one lands in the lightest shard. The unit shards are weighed by
  * tests/fixtures/unit-weights.json.
  */
 const REST_WEIGHTS: Readonly<Record<string, number>> = {
@@ -64,6 +65,7 @@ const REST_WEIGHTS: Readonly<Record<string, number>> = {
   "tests/integration/duck-poll.itest.ts": 319,
   "tests/integration/cli-catalog-read.itest.ts": 311,
   "tests/integration/duck-stream.itest.ts": 253,
+  "tests/integration/cli-join-open.itest.ts": 245,
   "tests/integration/duck-pool.itest.ts": 229,
   "tests/integration/cli-table-rename.itest.ts": 225,
   "tests/integration/cli-upgrade.itest.ts": 222,

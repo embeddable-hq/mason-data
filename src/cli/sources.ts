@@ -1348,6 +1348,36 @@ function withTableLf(text: string, e: WrittenEntry): { text: string } | { proble
 }
 
 /**
+ * THE FILE WITH ITS TOP `sync:` SET, the sync for all tables (issue 1218: the web page's "Sync for all tables"), and every
+ * other byte as it was: the value replaced where it sits (a comment after it kept), or, with none written, a line of its
+ * own just above `tables:` (at the end of a file with no `tables:`). A reason instead when the file does not parse, or its
+ * `sync:` is not a value on its own line.
+ */
+export function withFileSync(text: string, sync: TableSync): { text: string } | { problem: string } {
+  return inOwnLineEndings(text, (t) => withFileSyncLf(t, sync));
+}
+
+function withFileSyncLf(text: string, sync: TableSync): { text: string } | { problem: string } {
+  const doc = parseDocument(text, { uniqueKeys: true });
+  if (doc.errors.length) return { problem: `it is not YAML (${doc.errors[0]!.message.split("\n")[0]})` };
+  if (!isMap(doc.contents)) return { problem: "it is not a mapping" };
+  const top = (doc.contents as YAMLMap).items as Pair[];
+  const value = syncText(sync);
+  const own = top.find((p) => isScalar(p.key) && p.key.value === "sync");
+  const lineStart = (i: number): number => text.lastIndexOf("\n", i - 1) + 1;
+  if (own !== undefined) {
+    const v = own.value as (Ranged & { value?: unknown }) | null;
+    // (a `sync:` with no value is a mistake of the file, refused before any edit: sourceToEdit)
+    if (v === null || !isScalar(v) || !v.range || v.range[1] <= v.range[0]) return { problem: "its sync: is not one value" };
+    return { text: `${text.slice(0, v.range[0])}${value}${text.slice(v.range[1])}` };
+  }
+  const tables = top.find((p) => isScalar(p.key) && p.key.value === "tables");
+  if (tables === undefined) return { text: `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}sync: ${value}\n` };
+  const at = lineStart((tables.key as Ranged).range![0]);
+  return { text: `${text.slice(0, at)}sync: ${value}\n${text.slice(at)}` };
+}
+
+/**
  * The file with ONE entry's own `sync:` set (`sync`), or taken out (null: it follows the file's again), and every other
  * byte as it was — the entry's columns, key and comments too (`mason add orders --sync "poll 30s"` on a table already
  * added): the value spliced at its node's range, a line of its own under the entry's last key at its keys' indent, or —
@@ -1408,14 +1438,16 @@ export const entryShape = (e: TableEntry): string => JSON.stringify([e.name, e.t
  * WHAT IS WRONG WITH AN EDIT, read back before it is written (the reviews of PR 1145: a cut that ran on took the next
  * entry, a splice left a stray bracket, an entry written again lost its comments), or null. `text` is the file as the edit
  * would leave it, and `expected` every entry it must then hold. It must read as a sources file, keep the file's own keys
- * as they were (kind, url, database, sync, publication), hold exactly the entries expected, and keep every comment the
+ * as they were (kind, url, database, sync, publication) — but the top `sync:`, when the edit sets it (`top.sync`: the
+ * sync for all tables, issue 1218) —, hold exactly the entries expected, and keep every comment the
  * file had but those of the lines it cuts on purpose (`dropped`).
  */
-export function editProblem(before: { text: string; parsed: SourceFile }, text: string, expected: readonly TableEntry[], dropped: readonly string[] = []): string | null {
+export function editProblem(before: { text: string; parsed: SourceFile }, text: string, expected: readonly TableEntry[], dropped: readonly string[] = [],
+  top?: { sync: TableSync }): string | null {
   const now = parseSourceText(text, before.parsed.name, before.parsed.file);
   if ("problems" in now) return `the edit would leave it unreadable (${now.problems[0]!})`;
-  const own = (f: SourceFile): string => JSON.stringify([f.kind, f.url, f.database, f.sync ? syncText(f.sync) : null, f.publication]);
-  if (own(now) !== own(before.parsed)) return "the edit would change its keys outside tables:";
+  const own = (f: Pick<SourceFile, "kind" | "url" | "database" | "sync" | "publication">): string => JSON.stringify([f.kind, f.url, f.database, f.sync ? syncText(f.sync) : null, f.publication]);
+  if (own(now) !== own(top === undefined ? before.parsed : { ...before.parsed, sync: top.sync })) return "the edit would change its keys outside tables:";
   const want = new Map(expected.map((e) => [e.table, entryShape(e)]));
   for (const e of now.tables) {
     const w = want.get(e.table);

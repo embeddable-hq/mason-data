@@ -822,6 +822,69 @@ PUBLICATION … ADD TABLE`, the table's first change kicks a pass, as for any ga
 `streamedSyncedAt`, `prepareReplication`), `src/cli/run-server.ts` (the stream read before the tables);
 `tests/integration/cli-table-drop.itest.ts`.
 
+### A table that joins a publication (issue 1212, 2026-11-30)
+
+**Decision.** Every catch-up of a replicated table first reads which transactions hold a write lock on the table. It
+counts as covering the table only once all of them have ended. This holds for a whole sync's catch-up before its swap
+and for every later catch-up. The read is made once a catch-up mark, when its catch-up first begins. That is always
+after the publication carries the table, however it came to: Mason's own publication set to carry it (`mason add …
+--sync replication`, a switch to replication, a table made again under its name), a named publication its owner
+changed, or a run before this one. While a catch-up waits, the table stays marked behind and its catch-up is not
+queued. A whole sync is still swapped in, but stays behind. A pass checks again after a quarter of the time it has
+waited, from 2 s to 30 s. The table's line says what it waits for, in `mason status`, its `--json` and on the web page.
+
+**Why.** Found by the review of PR 1209, on Postgres 18.7, with synthetic tables. A transaction inserted a row, the
+table joined Mason's own publication by `mason add o1 --sync replication`, and the transaction inserted another row,
+updated one and committed. The second insert and the update arrived. The first never did, and `mason status` said the
+table was synced and streamed. Measured on Postgres 18.7 with `pg_logical_slot_peek_binary_changes` and pgoutput:
+pgoutput sends none of a transaction's changes written before the `ALTER PUBLICATION … SET TABLE`, and every one
+after it. The catch-up poll ran while the transaction was open, so its snapshot could not see the first insert either.
+A slot made anew does not have this gap, because its creation waits for every open transaction ("Logical
+replication"). A join waited for nothing.
+
+**Why at the catch-up, and not at the join.** A first version read the writers where the run joins the table to the
+publication. The review of PR 1215 found joins no step of the run sees. The owner of a named publication added a table
+while a transaction on it was open, and only then was its entry added: the row was lost on Postgres 19. A join whose
+`ALTER PUBLICATION` committed before a later query of the same step failed was not seen again either, since the next
+pass found the publication as it should be. A catch-up always follows a join, and nothing reaches the stream without
+one, so the catch-up is the one place that cannot miss a join. Read later than the join, the set is larger, never
+smaller: a transaction that wrote before the join and is still open still holds its lock. The cost is waiting for a
+writer that began after the join, whose changes the stream does carry. The set is read once a mark, so a busy table's
+later writers never hold its catch-up back.
+
+**Why locks, and not the snapshot alone.** The first idea was to wait until the snapshot's `xmin` passed the `xmax` read
+at the join. That is wrong on its own. A snapshot's `xmax` is the last completed transaction id plus one, not the next
+id to be given. A transaction that took its id after every completed one and is still open is not in the snapshot's
+list, and is at or past its `xmax`. Measured: with one transaction open and nothing completed after its id,
+`pg_current_snapshot()` read `758:758:`, so `xmin >= xmax` held while that transaction was open. `pg_locks` names it.
+A write takes `RowExclusiveLock` or a stronger lock on the table, or on the partition it writes, and holds it until the
+transaction ends. A transaction that has written holds a lock on its own id. So one read of `pg_locks` names every
+transaction that wrote the table and is still open. Each check after it asks only whether one of those ids is still
+locked. `pg_locks` is read by any role. `pg_stat_activity` hides other roles' sessions, which is why a slot made anew
+is not waited for that way ("Logical replication").
+
+**What it costs.** No lock is taken on a table, and nothing waits on the database. The partitions are found in
+`pg_inherits`. `pg_partition_tree` is not used, because it takes `AccessShareLock` on every partition, so a `TRUNCATE`
+held open on one blocked the read (the review of PR 1215). Measured on Postgres 18.7 with a `TRUNCATE` held open on a
+nested partition: the read named it and returned at once. A catch-up opens one short connection for the read, about
+2 to 7 ms on an idle server, round trip included. A pass runs at each check while a table waits, so a transaction left
+open for an hour costs a pass every 30 s for that hour. Only the transactions that wrote the table are waited for, so a
+long transaction elsewhere does not hold a table back.
+
+**What is left.**
+- On a standby, `pg_locks` holds none of the primary's transactions. There the snapshot decides: every transaction
+  running at the read must have ended. A transaction that took its id after every transaction completed by then is not
+  covered. On a busy primary another transaction completes within milliseconds, so this needs an idle primary and a
+  transaction open across the owner's `ADD TABLE`.
+- A named publication whose owner drops a synced table from it and adds it back between two of Mason's checks is not
+  seen to leave. Changes made while it was out are never published, and no catch-up runs. The `pg_publication_rel`
+  row's oid changes at such a re-add, so it could be detected.
+
+**Where.** `src/duck/publication.ts` (`WriterWait`, `writersSql`, `openSql`, `writersOver`, `writersRecheckMs`),
+`src/duck/sync.ts` (`writersOverNow`, `writersOpenNow`, `checkWriters`, `writersPending`, `catchUp`, `catchUpSide`,
+`swapCaughtUp`, `streamTable`); `tests/integration/cli-join-open.itest.ts`, `tests/integration/duck-writers-read.itest.ts`,
+`tests/duck-publication.test.ts`.
+
 ### One entry's problem holds its table alone (issue 1074, 2026-11-16)
 
 **Decision.** When the run reads the sources file again, each entry is checked against the catalog on its own
@@ -5201,3 +5264,77 @@ median of 5 to 7 runs, every answer the same by a digest of its rows.
 
 The joins of two equal sides were written by hand with the key moved ("forced"), since the size rule keeps them. They
 show it saves nothing there, so the rule costs nothing.
+
+### The catalog's check of the tables (issue 1206, 2026-11-30)
+
+**Decision.** Before a table is served, the listener's catalog is asked whether it holds it (issue 1197). That check
+now starts nothing where the catalog's own facts decide it (`catalogVerdict`, src/api/postgres/catalog.ts). The facts
+are the types of pg_catalog, the ones a primary key or unique index takes, the ones that take a collation, and the
+collations. They belong to the catalog's Postgres build, so they ship as `catalog-facts.ts`, and a test holds that file
+to the catalog's own answer. Where the facts cannot tell, the catalog is started, and one pass finds every table it
+refuses. The DDL runs in one transaction, a savepoint a statement. A pass that left tables out is rolled back, and the
+start boots once more without them: two boots, never one a table. A check that fails serves no table it never saw
+held, and is made again on its own schedule until it answers.
+
+**The options measured.** The issue named three. Each was built and timed on the same machine and data (below).
+- One pass finds every table refused. Kept. Alone, it leaves one start for every change of the tables: adding 10
+  tables still took 29.0 s against main's 32.6 s. It saves the most where tables are refused: 8 of them took 24.2 s
+  against main's 133 to 161 s.
+- The facts decide the check. Chosen: it removes the start from every change of tables of ordinary types. With it,
+  adding tables takes what it took with no check at all.
+- Every added table checked in one start. Not built. With the facts, a table of ordinary types needs no start to
+  batch. A type the catalog lacks costs one start the first time it is met. The catalog then says it lacks it (its
+  `to_regtype`), and every later check decides that type without a start.
+
+**Why the facts decide only what they can prove.** A table is decided held only where the rules prove what a start
+would do. These are the rules:
+- Each column has a type the catalog has, with a typmod inside Postgres's limits. Or it has an enum or a made type the
+  DDL declares, or citext. citext's array counts only beside a column of citext, which makes the extension.
+- No name is empty, longer than 63 bytes (Postgres cuts it, and two names cut alike are one), or holds a NUL. None is a
+  system column's, in a schema Postgres reserves, or one the catalog's own objects take: `<table>_pkey`, a foreign
+  key's `_fkey`, Postgres 18's `_not_null`, citext's type, or a type of pg_catalog.
+- Each key has 1 to 32 distinct columns. Each column has no collation of its own, and a type that a default btree
+  operator class takes, as GetDefaultOpClass picks one.
+- A foreign key joins two such columns of one type.
+- Every statement and every CREATE TABLE line is of a form these rules read (`covered`).
+
+A table is decided left out only when a column's type is one the catalog said it lacks. That means a plain name of its
+build that its `to_regtype` found missing, never citext, whose extension a try may simply not have made. Anything else
+is a start, which answers in the catalog's own words. A test holds each decision of some 200 shapes to the catalog's
+answer. The review of PR 1221 found 24 that the first rules called held where a start refused. Among them were a
+`citext[]` column with no citext beside it, a foreign key between two collations, `xmin` as a column's name and a key of
+33 columns. It also found citext learnt as lacking once a start left out the only citext table, which then refused
+every citext table after it.
+
+**OIDs.** A pass rolled back still takes OIDs. So the start after it boots afresh, and the catalog gives each type the
+OID a fresh boot of the tables served gives. A driver that caches a type's OID by its data source, such as Npgsql, sees
+the same OIDs at every start of the same tables.
+
+**What it does not change.** A query on a synced table still waits while tables are added: the listener replaces its
+catalog when the tables change, and the next statement starts it again (`Server.schema`). This was so before issue
+1197, and the check adds nothing to it. At this machine's quieter load it was a slowest query of 6.3 to 7.5 s with the
+change, and 6.9 to 7.6 s with no check at all.
+
+**Measured.** Synthetic tables on Postgres 19.0, in a throwaway cluster: 10 tables of one row of `bigint`, `text`,
+`numeric(12,2)` and `timestamptz`, 9 of one `oid8` column, 40 of `bigint`, `varchar(40)` and `timestamptz`, and a
+`served` table of 100,000 rows. Each run is a fresh project in poll mode, timed from the command to every table synced
+and served (to every table decided, for tables the catalog refuses: `mason wait` ends at the first failure). "Starts" is
+the catalog starts its log says. Machine: 4 cores, 16 GiB, Node 26.13.1, shared with other sessions; load average 3
+to 9 for these runs. "No check" is main with the check turned off. "One pass" is this change without the facts, as
+first built: a try after a pass that left tables out ran on the instance already booted, one boot less than now. The
+rows of refused tables were measured again once a start booted afresh for that try: two boots, one start logged.
+
+| case | main | no check | one pass | this change |
+|---|---|---|---|---|
+| `mason start` with 41 tables | 113.3 s, 41 starts | 14.1, 16.5 s | | 14.5, 14.6, 16.0 s, no start |
+| adding 10 tables at once | 32.6 s, 10 starts | 3.9, 4.1 s | 29.0 s, 10 starts | 4.1, 9.5, 5.5 s, no start |
+| adding 10 tables one at a time | 45.4 s, 10 starts | 17.9, 25.0 s | | 20.1, 22.1 s, no start |
+| adding 8 tables the catalog refuses | 132.9, 160.6 s, 8 starts | | 24.2 s, 8 starts | 10.1, 10.6 s, 1 start |
+| `mason start` with 9 tables it refuses, and 1 more | 204.8, 217.5 s, 10 starts | | 31.1 s, 10 starts | 14.5, 18.0 s, 1 start |
+| its first query after that | 3.8, 4.3 s | | 3.6 s | 3.8, 4.3 s |
+| adding 10 tables while a session queries `served` | 34.2 s | 6.4, 7.6 s | | 5.0, 8.7 s |
+| the slowest of those queries | 8.1 s, 10 of 43 over 1 s | 6.9, 7.6 s, 2 of 24 | | 6.3, 7.5 s, 2 of 23 or 24 |
+
+The same runs earlier the same day, under a load average of 8 to 25, kept the order: adding 10 tables took 82.8 s on
+main and 8.2 s with the change; 8 refused tables took 506.1 s, 128.2 s with one pass, and 19.9 s; a start with 9
+refused took 595 to 617 s, 124.6 s and 11.4 s. A query issued while tables were added waited up to 29 s on main.

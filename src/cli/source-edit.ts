@@ -15,10 +15,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Failure, FailureCode } from "./command.ts";
 import type { SourceTable } from "./preflight.ts";
+import type { LiveCheck, LiveVerdict } from "./sync-choice.ts";
 import { addedTables, catalogTable, chooseColumns, clashReason, copiedColumns, declaredReferences, editProblem, effectiveSync, entryComments, entryFields, entryName, entryProblems, everyColumnLeavesOut, findEntry, noKeyReason, parseSourceText, sourceFailure, sourceFileNames, sourcesDir,
-  referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
+  referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withFileSync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
   type Reference, type TableEntry, type WrittenEntry } from "./sources.ts";
-import { BIG_TABLE_ROWS, COSTLY_POLL_ROWS, COSTLY_POLL_SECONDS, syncText, type TableSync } from "../lib/table-sync.ts";
+import { BIG_TABLE_ROWS, COSTLY_POLL_ROWS, COSTLY_POLL_SECONDS, syncText, type AskedSync, type TableSync } from "../lib/table-sync.ts";
 import { projectWriteRefusal } from "./project.ts";
 import { DISK_SHORT, diskFit, diskShortWords, syncedEstimate, type DiskFit, type DiskRoom, type DiskUnknown } from "../duck/disk-fit.ts";
 import { relationKey } from "../lib/relation-key.ts";
@@ -54,8 +55,8 @@ const uncheckedEdit = (root: string, file: string, what: string, byHand: string)
  * lines cut on purpose (`dropped`). Else nothing is written, and the edit is refused with what to write by hand
  * (`byHand`). An edit that cannot be checked never reports success.
  */
-function writeChecked(at: EditTarget, text: string, expected: readonly TableEntry[], byHand: string, dropped: readonly string[] = []): void {
-  const problem = editProblem({ text: at.text, parsed: at.parsed }, text, expected, dropped);
+function writeChecked(at: EditTarget, text: string, expected: readonly TableEntry[], byHand: string, dropped: readonly string[] = [], top?: { sync: TableSync }): void {
+  const problem = editProblem({ text: at.text, parsed: at.parsed }, text, expected, dropped, top);
   if (problem !== null) throw uncheckedEdit(at.root, at.file, problem, byHand);
   fs.writeFileSync(at.file, text);
 }
@@ -259,7 +260,8 @@ export function diskRefusal(f: DiskFit): Refusal {
  * `key` the columns a table with no primary key is copied by. The entry and the file's other entries must hold against
  * the database first: an edit is never written over a file the next read would refuse.
  *
- * ITS SYNC (`o.sync`, --sync): written on the entry as its own `sync:`; else an entry's own is kept; else a NEW entry
+ * ITS SYNC (`o.sync`, --sync): written on the entry as its own `sync:` — or, asked as `default` (`--sync default`, the
+ * page's "Same as all tables"; issue 1217), its own `sync:` taken off, so it follows the file's; else an entry's own is kept; else a NEW entry
  * follows the file's default — unless the table is over `BIG_TABLE_ROWS` and that default polls, when the entry is
  * written `sync: off` and said (`bigOff`): a poll scans its table whole — or the default is `replication` and the table
  * cannot be (a `--key` table, REPLICA IDENTITY NOTHING), when it is written `sync: poll 5m` and said why (`notReplicated`;
@@ -268,7 +270,7 @@ export function diskRefusal(f: DiskFit): Refusal {
  * line is written (`withEntrySync`: its comments too).
  */
 export function addEntry(at: EditTarget, db: EditCatalog, table: string, columns: readonly string[] = ["*"], key: readonly string[] | null = null,
-  o: { sync?: TableSync; keep?: boolean; yes?: boolean } = {}): PickResult {
+  o: { sync?: AskedSync; keep?: boolean; yes?: boolean } = {}): PickResult {
   const t = db.tables.find((x) => x.source === table);
   if (!t) throw new Refusal(404, `${table} is not a table of ${db.database} that this user can read`);
   const p = plannedEntry(at.parsed, db, t, columns, key, o, () => othersHold(at, db, [table], `add ${entryName(table)}`));
@@ -410,7 +412,7 @@ function plannedReferences(file: SourceFile, db: EditCatalog, t: SourceTable, en
  * the sync is checked.
  */
 export function plannedEntry(file: SourceFile, db: EditCatalog, t: SourceTable, columns: readonly string[] = ["*"], key: readonly string[] | null = null,
-  o: { sync?: TableSync; keep?: boolean } = {}, others: () => void = () => {}): PlannedEntry {
+  o: { sync?: AskedSync; keep?: boolean } = {}, others: () => void = () => {}): PlannedEntry {
   const table = t.source;
   if (key !== null && t.key.length) throw new Refusal(400, `${table} has a primary key (${t.key.join(", ")}), which Mason keys it by: leave --key out`);
   const was = file.tables.find((e) => e.table === table);
@@ -443,12 +445,20 @@ export function plannedEntry(file: SourceFile, db: EditCatalog, t: SourceTable, 
   const notReplicated = o.sync === undefined && (was?.sync ?? null) === null && fileSync.mode === "replication" ? unreplicable : null;
   // --sync replication asked of one: refused with the COMMAND to run (the person is at it), its own flags kept — the
   // file's words are for an entry written by hand (src/cli/sources.ts entryProblems)
-  if (o.sync?.mode === "replication" && unreplicable !== null) {
+  // So is --sync default under a file whose sync: is replication (issue 1217): the person asked for the file's sync, and
+  // it cannot keep this table. Its own sync: stays as it was, and the refusal says the line that polls it
+  const followsReplication = o.sync?.mode === "default" && fileSync.mode === "replication";
+  if ((o.sync?.mode === "replication" || followsReplication) && unreplicable !== null) {
     const rest = columns.filter((c) => c !== "*");
     const flags = keep ? "" : `${columns.includes("*") ? (rest.length ? ` --include ${rest.join(",")}` : "") : ` --columns ${rest.join(",")}`}${key !== null ? ` --key ${key.join(",")}` : ""}`;
-    throw new Refusal(400, `${table} cannot be kept current by logical replication: ${unreplicable} — mason add ${entryName(table)}${flags} --sync "poll 5m" polls it instead`);
+    throw new Refusal(400, `${table} cannot be kept current by logical replication${followsReplication ? ", the sync the sources file sets for all tables" : ""}: ` +
+      `${unreplicable} — mason add ${entryName(table)}${flags} --sync "poll 5m" polls it instead`);
   }
-  const sync: TableSync | null = o.sync ?? was?.sync ?? (bigOff ? { mode: "off" } : notReplicated !== null ? { mode: "poll", every: "5m", seconds: 300 } : null);
+  // --sync default: no sync: of its own, whatever it had, so it follows the file's (issue 1217); else the one asked,
+  // else its own, else none — but a new big table under a polling default, or one replication cannot keep under a
+  // replicating default
+  const sync: TableSync | null = o.sync?.mode === "default" ? null
+    : o.sync ?? was?.sync ?? (bigOff ? { mode: "off" } : notReplicated !== null ? { mode: "poll", every: "5m", seconds: 300 } : null);
   const bare = { name: was?.name ?? entryName(table), table, columns: chosen.columns, exclude: chosen.exclude, key: keep ? was.key : key === null ? null : [...key], sync };
   // its references (issue 1143): only its sync asked, they stay as they are; else the foreign keys the database declares
   const refs = keep ? { own: was.references ?? [], after: [...file.tables.filter((e) => e.table !== table), { ...bare, ...(was.references ? { references: was.references } : {}) }],
@@ -559,4 +569,145 @@ export function removeEntries(at: EditTarget, db: EditCatalog, names: readonly s
   writeChecked(at, out, expected, `delete the entries of ${entries.map((e) => `tables.${e.name}`).join(", ")}` +
     (referencesRemoved.length ? `, and the references to ${entries.length === 1 ? "it" : "them"} in ${[...new Set(referencesRemoved.map((x) => `tables.${entryName(x.table)}.references`))].join(", ")}` : ""), dropped);
   return { removed: [...new Set(gone)], file: at.file, referencesRemoved };
+}
+
+// ------------------------------------------------------------------ the sync for all tables (issue 1218)
+
+/** A table the sync for all tables would change, or a big table it would poll, as the web page lists it before saving. */
+export interface SyncForAllTable {
+  table: string;
+  /** its sync now and after the save, as the file writes it, and where each comes from (`effectiveSync`) */
+  now: { value: string; from: "entry" | "file" | "default" };
+  after: { value: string; from: "entry" | "file" | "default" };
+  /** the catalog's row estimate and size, or null */
+  rows: number | null; bytes: number | null;
+  /** over BIG_TABLE_ROWS, and the new sync would poll it: it keeps its sync unless it is ticked (`big`) */
+  big: boolean;
+  /** a big table not ticked, or a table that can't use Live (`cannotLive`): it keeps its sync, written on its own entry;
+   *  its `after` is its `now` */
+  kept: boolean;
+  /** LIVE FOR ALL TABLES (issue 1219): the checks that keep this table from logical replication, each with its reason and
+   *  the SQL that fixes it where there is one (a named publication's `ALTER PUBLICATION … ADD TABLE …`); null for a table
+   *  that can use it, or that Live does not reach */
+  cannotLive: LiveCheck[] | null;
+  /** what a poll at the new interval costs the database, for a big table (`pollLoad`), else null */
+  cost: PollLoad | null;
+  /** WHAT IT READS RIGHT AWAY: a table whose sync changes is read once at once, a scan of the whole table on the database
+   *  (src/duck/sync.ts: a changed sync is caught up by one poll) — its rows and how long that scan takes (`pollLoad`'s
+   *  `rows`, `scanSeconds` and `basis`); null for a table whose sync does not change, or whose rows are not known */
+  firstPoll: PollLoad | null;
+}
+
+/** What setting the sync for all tables does (`GET /api/sync-all`, before saving; `POST /api/sync-all`, saved). */
+export interface SyncForAll {
+  /** the sync asked, as the file writes it, and the file's top `sync:` now (`from: default`: none written, so off) */
+  sync: string;
+  now: { value: string; from: "file" | "default" };
+  /** the tables with a `sync:` of their own (they keep it unless `switchOwn`) */
+  own: string[];
+  switchOwn: boolean;
+  /** every table whose sync changes, and every big table the sync asked would poll (ticked or kept) */
+  tables: SyncForAllTable[];
+  /** how many tables' sync changes */
+  changed: number;
+  /** Live for all tables: the database's own checks, its warnings among them (the WAL cap); null for Off or a poll */
+  live: LiveCheck[] | null;
+  /** the file says so already: nothing is written */
+  already: boolean;
+  /** the sources file, absolute */
+  file: string;
+}
+
+/** A poll's whole-table scan, whatever the interval: what reading a table once costs (`firstPoll`). */
+const ONE_SCAN: Extract<TableSync, { mode: "poll" }> = { mode: "poll", every: "1d", seconds: 86_400 };
+
+/** What the sync for all tables is asked to be: the sync, whether the tables with their own switch too, the big tables
+ *  ticked, and for Live every table's checks (`liveForAll`, src/cli/sync-choice.ts), read before. */
+export interface SyncForAllAsk { sync: TableSync; switchOwn: boolean; big: readonly string[]; live?: LiveVerdict }
+
+/**
+ * THE SYNC FOR ALL TABLES, PLANNED (issue 1218): the file's top `sync:` set to `o.sync`, and what that does to each table,
+ * decided in ONE place for the page's list and the write. A table with a `sync:` of its own keeps it, unless `o.switchOwn`
+ * takes it off. A table over BIG_TABLE_ROWS that the new sync would poll keeps the sync it has, written on its own entry,
+ * unless `o.big` names it — as `mason add` writes `sync: off` for a big table under a polling file: a poll scans the
+ * whole table on the database each time.
+ *
+ * LIVE (issue 1219): a table the switch would put on logical replication is held to its checks (`o.live`, read in one
+ * pass). One that can't use Live keeps the sync it has, written on its own entry, so nothing about it changes silently
+ * and nothing starts a scan nobody asked for; its reasons are listed (`cannotLive`). A database check that refuses Live
+ * refuses the whole switch, unless no table would switch.
+ */
+export function planSyncForAll(file: SourceFile, db: Pick<EditCatalog, "tables" | "measured">, o: SyncForAllAsk):
+  { plan: Omit<SyncForAll, "already" | "file">; entries: TableEntry[] } {
+  const unknown = o.big.filter((t) => !file.tables.some((e) => e.table === t));
+  if (unknown.length) throw new Refusal(400, `big names ${unknown.join(", ")}, which the sources file does not sync`);
+  const top = effectiveSync(file, undefined);
+  const after: SourceFile = { ...file, sync: o.sync };
+  const tables: SyncForAllTable[] = [];
+  // how many tables the switch would put on logical replication, before their own checks
+  let intoLive = 0;
+  const entries = file.tables.map((e) => {
+    const t = db.tables.find((x) => x.source === e.table);
+    const now = effectiveSync(file, e);
+    // its own sync: taken off when asked (`switchOwn`), else as it is
+    const next = { ...e, sync: e.sync !== null && o.switchOwn ? null : e.sync };
+    let then = effectiveSync(after, next);
+    const changes = syncText(then.sync) !== syncText(now.sync);
+    const big = changes && then.sync.mode === "poll" && t !== undefined && t.rows !== null && t.rows > BIG_TABLE_ROWS;
+    // into Live: the checks this table fails, else none (fail closed: a table not checked, or not on the database, can't)
+    const cannotLive = changes && then.sync.mode === "replication" ? liveRefused(t, o.live?.tables.get(e.table)) : null;
+    if (cannotLive !== null) intoLive++;
+    const kept = (big && !o.big.includes(e.table)) || (cannotLive !== null && cannotLive.length > 0);
+    // a big table not ticked, or one that can't use Live, keeps the sync it has, on its own entry (nothing written when
+    // it is its own already)
+    const written = kept ? { ...e, sync: now.sync } : next;
+    if (kept) then = effectiveSync(after, written);
+    const measured = db.measured?.(e.table) ?? null;
+    if (changes || big) {
+      tables.push({ table: e.table, now: { value: syncText(now.sync), from: now.from }, after: { value: syncText(then.sync), from: then.from },
+        rows: t?.rows ?? null, bytes: t?.bytes ?? null, big, kept, cannotLive: cannotLive?.length ? cannotLive : null,
+        cost: big && o.sync.mode === "poll" && t !== undefined ? pollLoad(t, o.sync, measured) : null,
+        firstPoll: !kept && t !== undefined ? pollLoad(t, ONE_SCAN, measured) : null });
+    }
+    return written;
+  });
+  const live = o.sync.mode === "replication" ? o.live?.database ?? [NOT_CHECKED] : null;
+  const refused = (live ?? []).filter((c) => c.state === "refused");
+  if (intoLive > 0 && refused.length) throw new Refusal(409, LIVE_REFUSED, { message: LIVE_REFUSED, code: "refused",
+    why: refused.map((c) => `${c.name}: ${c.detail}${c.sql ? ` (${c.sql})` : ""}`).join("\n"),
+    fix: "fix the database as said, then choose Live again; or choose Off or a poll for all tables, which needs none of this" });
+  return { plan: { sync: syncText(o.sync), now: { value: syncText(top.sync), from: top.from === "file" ? "file" : "default" },
+    own: file.tables.filter((e) => e.sync !== null).map((e) => e.table), switchOwn: o.switchOwn, tables, changed: tables.filter((x) => !x.kept).length, live }, entries };
+}
+
+/** Live for all tables when the database refuses it: no table can be kept current by logical replication. */
+const LIVE_REFUSED = "the database can't keep tables current by logical replication, so Live can't be the sync for all tables";
+/** A check not read: what Live is then, refused (fail closed). */
+const NOT_CHECKED: LiveCheck = { name: "database", state: "refused", detail: "the database's checks for logical replication were not read" };
+
+/** The checks that keep a table from Live (`checks`: its own and the database's for it, `liveForAll`), none when it can
+ *  use it. A table the database lacks, or whose checks were not read, can't (fail closed). */
+function liveRefused(t: SourceTable | undefined, checks: readonly LiveCheck[] | undefined): LiveCheck[] {
+  if (t === undefined) return [{ name: "table", state: "refused", detail: "Mason can't find this table on the database now" }];
+  return (checks ?? [NOT_CHECKED]).filter((c) => c.state === "refused");
+}
+
+/**
+ * THE SYNC FOR ALL TABLES, WRITTEN: the file's top `sync:` (`withFileSync`) and each entry `planSyncForAll` changes — its
+ * own `sync:` taken off, or a kept big table's written — each line alone, every other byte as it was, read back before
+ * it is written (`writeChecked`). The one writer of the sources file, as `addEntry` is: a project whose files are
+ * read-only is refused before (`sourceToEdit`).
+ */
+export function setSyncForAll(at: EditTarget, db: EditCatalog, o: SyncForAllAsk): SyncForAll {
+  othersHold(at, db, [], "set the sync for all tables");
+  const { plan, entries } = planSyncForAll(at.parsed, db, o);
+  const changedEntries = entries.filter((e, i) => JSON.stringify(e.sync) !== JSON.stringify(at.parsed.tables[i]!.sync));
+  const already = at.parsed.sync !== null && syncText(at.parsed.sync) === plan.sync && changedEntries.length === 0;
+  if (!already) {
+    let r: { text: string } | { problem: string } = withFileSync(at.text, o.sync);
+    for (const e of changedEntries) if (!("problem" in r)) r = withEntrySync(r.text, e, e.sync);
+    if ("problem" in r) throw new Refusal(409, `${path.relative(at.root, at.file)} cannot be edited: ${r.problem}`);
+    writeChecked(at, r.text, entries, [`write sync: ${plan.sync} at the top`, ...changedEntries.map((e) => `write its entry as ${entryLine(e)}`)].join(", and "), [], { sync: o.sync });
+  }
+  return { ...plan, already, file: at.file };
 }

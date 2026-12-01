@@ -71,8 +71,9 @@ const NAME = "<name>";
  * of these (tests/cli-ui-read-only.test.ts sends every method to every route of the server).
  */
 export const AREA_ROUTES: Readonly<Record<PageArea, ReadonlyArray<readonly [method: string, path: string]>>> = {
-  // Add, Columns… and Name its key… (POST /api/pick), Remove (POST /api/remove), Sync now (POST /api/sync)
-  tables: [["POST", "/api/pick"], ["POST", "/api/remove"], ["POST", "/api/sync"]],
+  // Add, Columns… and Name its key… (POST /api/pick), Remove (POST /api/remove), Sync now (POST /api/sync), Sync for
+  // all tables (POST /api/sync-all)
+  tables: [["POST", "/api/pick"], ["POST", "/api/remove"], ["POST", "/api/sync"], ["POST", "/api/sync-all"]],
   // Add a user (POST /api/users), Disable, Enable, Connects from… (POST /api/users/<name>/disable|enable|from), Remove
   users: [["POST", "/api/users"], ["POST", `/api/users/${NAME}/disable`], ["POST", `/api/users/${NAME}/enable`], ["POST", `/api/users/${NAME}/from`],
     ["DELETE", `/api/users/${NAME}`]],

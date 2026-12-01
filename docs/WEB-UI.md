@@ -148,12 +148,44 @@ followed close it. The icons are Lucide's (ISC), vendored whole under `src/web/v
   added list has no Columns or Sync column, since a table not added has neither. Its own Columns… is beside its Add
   (below). A table added from that list keeps its row there until the lists are laid out again, and its columns and
   its sync are buttons in the line under it.
+- **Tables**, the **Sync for all tables** line over the Added list (issue 1218): the sync every table follows unless its
+  entry says its own (the sources file's top `sync:`, `/api/state` `source.sync`), the button that opens its dialog, and
+  how many tables have their own sync, which they keep. The dialog reads `GET /api/sync-all` as it opens and offers
+  Off, the poll presets and Live (replication), the current one marked, and, when tables have their own sync, a box to
+  switch them too, not ticked. Live is greyed out while one of the database's own checks refuses it (wal_level, the
+  role, a free slot, a standby on 16+ with no publication named, a named publication that does not exist), each with
+  its reason and the SQL that fixes it, as a table's Sync choice says them (issue 1219). When Live is the sync for all
+  tables already, it is the ticked current choice. Review changes reads what saving would do
+  (`GET /api/sync-all?sync=…`) and lists, before anything is saved, every table whose sync changes, with its size and
+  what reading it right away costs: a table whose sync changes is read once at once, a scan of the whole table on the
+  database. Each table over 1,000,000 rows that the new poll would scan is listed with that poll's cost and a box, not
+  ticked: it keeps the sync it has, written on its own entry, unless ticked, as `mason add` writes `sync: off` for a big
+  table under a polling file. Ticking one reads what saving does again. For Live, every added table's checks are read
+  in one pass, on one connection, with no row of any table read. Each table that can't use Live is listed with its
+  reasons and the SQL that fixes them, and keeps the sync it has, written on its own entry: one a named publication
+  lacks (with the `ALTER PUBLICATION … ADD TABLE …` line for the database's owner to run, since Mason never changes a
+  named publication), one with no primary key, one with `REPLICA IDENTITY NOTHING`, and, with no publication named, one
+  Mason's database user doesn't own (Postgres lets only a table's owner add it to Mason's own publication; a table's
+  Sync choice refuses Live for the same reason). The database's warnings, such as no WAL cap, are said there too. Save
+  sends `POST /api/sync-all`, the one writer of the sources file, which reads the checks again, and what it did is said
+  beside the line. Where the page may not edit the sources file, the line says the sync alone and how many tables have
+  their own, dim, with no button, its title the reason.
 - **Tables**, an added table's **sync**, in its Sync column (`Off`, `Every 5 minutes`, `Live (replication)`, as the run
-  keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way): a button that opens
-  its **Sync choice**, a
+  keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way), with where it comes
+  from on a line under it: `all tables` when its entry has no `sync:` of its own and it follows the sources file's
+  top `sync:`, `this table only` when it has its own (after a comma in the note: `Sync: Off, all tables`) (`/api/state` `tables[].entry.sync`, null for none; issue 1217).
+  The words are a button that opens its **Sync choice**, a
   dialog beside it that reads `GET /api/tables/<table>/sync` once, as it opens (never on a timer: it opens a connection
   to the database), and saves with `POST /api/pick` `{ table, picked: true, sync, keep: true }`, as `mason add <table>
   --sync …` does, writing the entry's `sync:` line alone:
+  - **Same as all tables, now …**, first: the table follows the sync for all tables (the file's top `sync:`, else
+    Off). Saving it sends `sync: "default"` (`mason add <table> --sync default`), which takes the entry's own `sync:`
+    off. It is the current choice whenever the table has no `sync:` of its own. When the sync for all tables is Live
+    and this table fails a Live check, it is shown disabled with the checks it fails, unless it is the current choice
+    already. For a big table under a polling
+    default it shows that poll's cost and asks before saving, as a poll does. A line under it, "Or set this table on
+    its own:", leads the choices below, each of which sets this table alone: Off then means off for this table,
+    whatever the sync for all tables is, and each is the current choice only while it is the table's own.
   - **Off**, the default: synced once, then only by Sync now. Nothing turns on load on the database unless chosen.
   - **Every 5 minutes, 15 minutes, hour or day** (presets only), each saying it scans the whole table on the database at
     that interval. For a table over 1,000,000 rows, what every interval shares is said once over the choices: the
@@ -546,8 +578,8 @@ listens, and every browser connection crosses that one ssh connection as frames 
   Anything but `0` or `1` refuses the start; `mason start` refuses it.
 - **A read-only page that still edits its tables: `MASON_UI_READ_ONLY_ALLOW=tables`.** For a page embedded in a site
   that does the rest itself (its users, say), `MASON_UI_READ_ONLY=1` beside it keeps the Tables page's Add, Columns…,
-  Name its key…, Remove and Sync now, and the Overview's Add a table. The server lets through exactly those routes
-  (`POST /api/pick`, `POST /api/remove`, `POST /api/sync`) and refuses every other change of the page as before — a
+  Name its key…, Remove, Sync now and Sync for all tables, and the Overview's Add a table. The server lets through
+  exactly those routes (`POST /api/pick`, `POST /api/remove`, `POST /api/sync`, `POST /api/sync-all`) and refuses every other change of the page as before — a
   user added, disabled, enabled or removed, a statement cancelled, a share, a route added later — with "the web page is
   read-only here" and a `why` that says what is still allowed; the pages for those still say why they offer nothing,
   and `/api/state` says `pageReadOnlyAllow: ["tables"]`. `MASON_PROJECT_READONLY=1` still wins: a project deployed as
@@ -872,8 +904,8 @@ reads:
   `added`, `reason` (why `mason add` without a key cannot add it: no primary key, with the `--key` to name; null for a
   table that can be added and for one added), `addedColumns` and `copyKey` (what its entry syncs, and the key it names;
   null when not added), `columnCount` (how many columns the table has), an added table's `entry` (its entry as the
-  sources file says it: `{ columns, exclude, key }`, `columns` null for every column but `exclude`, `key` null for its
-  primary key) and `everyColumnLeavesOut` (the columns `mason add <table>` with no `--columns` leaves out: they look
+  sources file says it: `{ columns, exclude, key, sync }`, `columns` null for every column but `exclude`, `key` null for its
+  primary key, `sync` its own `sync:` as the file writes it, or null when it follows the file's for all tables) and `everyColumnLeavesOut` (the columns `mason add <table>` with no `--columns` leaves out: they look
   like secrets), `copy` (its first sync, below, or null) and `error`. A table not added has `estimateBytes`: about
   how many bytes its synced data would take on disk, every column, estimated from the catalog when the run read it
   (null for a table added). An added table short of disk has `diskShort`: `{ code: "disk_short", neededBytes,
@@ -901,7 +933,7 @@ reads:
   `bytesPerSecond`, `secondsLeft`, `share`), and `retired` when a done copy is in a layout this Mason no longer keeps
   (it serves as it was until it is synced again).
 - `source.sync`: the file's own `sync:` (`default`, and `written`), which every entry follows unless its own says
-  otherwise.
+  otherwise, and `own`, how many entries say their own.
 - `sourcesReadOnly`: why the page offers no Add or Remove, or null. Either the project is deployed read-only, which
   refuses an edit `409`, or the server cannot write the sources file, which fails an edit `500` `failed`.
 - `pageReadOnly`: the page's read-only reason, or null. It does not apply to the operator.
@@ -919,7 +951,9 @@ for a foreign key, else null). A table the catalog lacks is `404` `not_found`. A
 
 **One table's Sync choice: `GET /api/tables/<table>/sync`** (the Tables page's, read when the choice opens; never part of
 the polled `/api/state`), with `<table>` URL-encoded. The answer has `table`; `sync`, its sync now as the sources file
-says it (`{ value, from }`, `from` `entry`, `file` or `default`), or null for a table not added; `rows`; `bigRows` (over
+says it (`{ value, from }`, `from` `entry`, `file` or `default`), or null for a table not added; `default`, the sync for
+all tables (`{ value, from, cost }`: the file's top `sync:`, `from` `file`, else `off`, `from` `default`; `cost` as a
+poll's below, for a big table under a polling default, else null); `rows`; `bigRows` (over
 1,000,000 rows: the page asks before saving a poll); `polls`, the polls offered (`{ sync, seconds, cost }`: `poll 5m`,
 `poll 15m`, `poll 1h`, `poll 1d`, `cost` the estimate for a big table, else null: `{ rows, scanSeconds, everySeconds,
 busyPercent, basis: measured | first-sync | assumed, rowsPerSecond }`); and `live`: `allowed` (no check
@@ -937,7 +971,8 @@ address. A table the catalog lacks is `404` `not_found`.
 
 - `columns`: the columns to sync (the key is always added), or `["*"]` for every one (the default);
 - `key`: for a table with no primary key, the NOT NULL columns of a unique index;
-- `sync`: `off`, `poll <interval>` or `replication`, in the sources file's grammar;
+- `sync`: `off`, `poll <interval>` or `replication`, in the sources file's grammar, or `default`, which takes the
+  entry's own `sync:` off so the table follows the file's (`mason add --sync default`);
 - `keep: true` changes only the `sync:` of a table already added; its columns and its `key` stay as they are;
 - `yes: true` adds it even when it likely won't fit on disk (`mason add --yes`, the page's Add anyway).
 
@@ -974,6 +1009,32 @@ and `state`, the lean state after the edit. The tables' synced data is dropped a
 | 400 | `usage` | `tables` is not a non-empty list of strings (`send { tables: [name, …] }`); a name that is not a table's name |
 | 404 | `not_found` | a name the file does not have, with the closest one it has |
 | 409 | `refused` | the project's files are read-only; an entry that stays fails against the database; the file's `url:` now names another database |
+
+### The sync for all tables: `GET` and `POST /api/sync-all`
+
+The sources file's top `sync:`, which every table follows unless its entry says its own (issue 1218):
+
+- `GET /api/sync-all`: the choices, `{ now: { value, from }, own, polls, live, file }`: the sync for all tables now
+  (`from` `file`, else `default`: none written, so off), the tables with a sync of their own, the polls offered, and
+  `live: { allowed, checks }`, the database's own checks of logical replication, read now over one connection (issue
+  1219). A refused one keeps Live from being chosen.
+- `GET /api/sync-all?sync=poll%201h&switchOwn=1&big=public.events`: what saving it would do, nothing written. `sync`
+  is Off, a poll or `replication` in the sources file's grammar, `switchOwn=1` takes the tables' own `sync:` off too,
+  and each `big` is a table over 1,000,000 rows ticked to take the poll. The answer is `{ sync, now, own, switchOwn,
+  tables, changed, live, file }`: `tables` lists every table whose sync changes and every big table the poll would
+  scan, each `{ table, now, after, rows, bytes, big, kept, cannotLive, cost, firstPoll }` (`now` and `after` as
+  `{ value, from }`; `kept`: a big table not ticked, or a table that can't use Live, which keeps its sync on its own
+  entry; `cannotLive`: for `replication`, the checks that keep the table from it, each `{ name, state, detail, sql? }`,
+  else null; `cost` the poll's `pollLoad` for a big table; `firstPoll` what reading it once right away costs, a
+  whole-table scan, as `pollLoad`'s `rows`, `scanSeconds` and `basis`, or null). `live` is the database's own checks
+  for `replication`, its warnings among them, else null. For `replication` every added table's checks are read in one
+  pass over one connection, and a database check that refuses it is `409` `refused`, with each check in `why`, unless
+  no table would switch.
+- `POST /api/sync-all` `{ "sync": "poll 1h", "switchOwn"?: false, "big"?: [] }`: writes the top `sync:` and each entry
+  the plan changes, each line alone, every comment kept, read back before it is written. The answer is the plan with
+  `already` (nothing written) and `state`. Refused as an add is: `400` `usage` for a wrong body, `409` `refused` where
+  the project's files are read-only, another entry fails against the database, or, for `replication`, the database's
+  checks read again at the save refuse it.
 
 ### Sync tables now: `POST /api/sync`
 

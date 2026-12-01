@@ -392,7 +392,7 @@ test("the state: a copy under way says its rows so far, one not reached is waiti
     assert.deepEqual((by.get("public.customers") as unknown as { kept?: unknown }).kept, { by: "poll", sync: { mode: "off" }, syncedAt: "2026-10-24T10:01:00.000Z", nextAt: null });
     assert.equal("unsynced" in by.get("public.customers")!, false, "no table carries the run's old row-limit verdict");
     // the sources file's default sync, for every table without its own: said with whether the file writes it
-    assert.deepEqual((s.body.source as { sync?: unknown }).sync, { default: "off", written: false });
+    assert.deepEqual((s.body.source as { sync?: unknown }).sync, { default: "off", written: false, own: 0 });
     const post = async (p: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
       const r = await fetch(`http://127.0.0.1:${ctx.port}${p}`, { method: "POST", headers: { Authorization: "Bearer t0ken-of-this-run", "Content-Type": "application/json" }, body: JSON.stringify(body) });
       return { status: r.status, body: await r.json() as Record<string, unknown> };
