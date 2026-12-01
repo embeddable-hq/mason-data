@@ -33,6 +33,30 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
 
 ## What was wrong and is now right
 
+- **A whole row of a table an outer join leaves unmatched is now NULL, as in Postgres.** In `a LEFT JOIN b`, a row of
+  `a` with no match read `row_to_json(b)` as `{"id":null,…}` and `b::text` as `(,)`. Both are now NULL. So are
+  `to_json(b)`, `to_jsonb(b)`, `b` itself, and the element `json_agg(b)` adds. It holds for a RIGHT and a FULL JOIN, a
+  nested join, and a subquery or a WITH query that selects its table's primary key, a count or a constant. A subquery
+  whose every column may be NULL in a matched row is now refused by name, since Mason cannot tell its unmatched rows.
+  Select its primary key too, or name its columns. Such a subquery is still answered where no row can be left
+  unmatched, as Postgres decides it. That is a WHERE or an inner join above that is never true for an unmatched row,
+  such as `WHERE d.v = 'x' OR d.v = 'y'`, `JOIN o ON o.id = d.a_id` or `WHERE EXISTS (…)`.
+  - A subquery that always gives exactly one row is answered when it is joined `ON true`, in any join.
+  - It is also answered in a LEFT or RIGHT JOIN on another condition, such as `ON a.id = 1`, when that condition meets
+    four rules. It reads none of the subquery's columns. It holds no subquery, such as `EXISTS (…)` or `IN (SELECT …)`.
+    Every column it reads is a column of a named table or subquery in the same FROM, never one of a query around it.
+    It calls no volatile function, such as `random()`.
+  - Any other one-row subquery is refused by name: in a FULL JOIN on a condition other than `true`, unless a WHERE
+    leaves no row of it unmatched, or on a condition that breaks one of the four rules.
+  - A table's whole row read through a column alias list that renames its columns, such as `b AS bb(a_id, id)`, is
+    refused by name. Before, `bb::text` and `row_to_json(bb)` read the columns by the table's names, so `id` read
+    `a_id`. Name its columns, or read the table without the list.
+- **The whole row of a subquery that names two columns alike now reads each column.** In
+  `(SELECT v AS id, a_id, id FROM d) x`, `x::text` and `row_to_json(x)` read the first `id` twice. Now each column
+  reads its own value, as in Postgres.
+- **Two subqueries with the same name in one query no longer break each other.** This covers a subquery that names
+  two columns alike, or two in different case, such as `"T"` and `t`. Another subquery with its name, in a `UNION ALL`
+  arm or an `EXISTS`, failed with 42703 or 42804. Now each reads its own columns.
 - **On a Postgres 19 source, a query that compared a `pg_lsn` column with a value gave wrong answers.** Postgres 19
   writes a `pg_lsn` with 8 hex digits after the slash (`0/016B3748`, where 18 wrote `0/16B3748`). So `=` and `IN`
   found no rows, and `<>` returned every row. A `pg_lsn` value written in such a query came back in 18's form. Now, in
