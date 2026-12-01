@@ -30,6 +30,18 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   `mason add <table> --sync replication` refuses it the same way while Mason runs.
 - **`mason add <table> --sync` refuses a value with a space that is not a plain space**, such as a no-break space
   pasted from a document. It also suggests `default` for a value close to it, such as `DEFAULT` or `defualt`.
+- **`mason deploy` sends nothing when the service says another address serves the replica.** A hosted service may
+  serve some replicas at another address than the one `MASON_CLOUD_URL` names. Before, `mason deploy` still sent the
+  project to the address it was set to. Now it stops with exit 1, names both addresses, and says what to run:
+  `MASON_CLOUD_URL=<address> mason login`, then `mason deploy` again with `MASON_CLOUD_URL` set to that address. A CI
+  token stops the same way. Mason never sends your project or your login to that address by itself.
+- **`mason replica status` and `mason replica list` say where a replica is served**, when it is not the address you
+  asked. Status shows it as a `served at` row, and list on the replica's line. With `--json`, each replica carries
+  `service`, which is `null` when the address you asked serves it.
+- **After an HTTP 421 (this address does not serve what you asked for), every hosted command says what to do next**:
+  set `MASON_CLOUD_URL` to the address the service names, and log in there. Before, it said to run `mason login`.
+  `mason deploy` now also stops at a 421 to the question it asks before it sends, so nothing is sent. And a 421 to the
+  deploy itself no longer sends your project a second time.
 
 ## What was wrong and is now right
 

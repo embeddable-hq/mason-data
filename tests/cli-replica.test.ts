@@ -57,7 +57,7 @@ Next:
   assert.equal(j.a.code, 0, j.a.stdout);
   const v = JSON.parse(j.a.stdout) as Record<string, unknown>;
   assert.deepEqual(Object.keys(v), ["replica", "checks", "next"]);
-  assert.deepEqual(v.replica, { ...replicaOf(), page: null, pending: [], mason: null });
+  assert.deepEqual(v.replica, { ...replicaOf(), page: null, service: null, pending: [], mason: null });
   assert.deepEqual(v.checks, [{ source: "app", outcome: "passed", missing: [],
     checks: [{ name: "connects", status: "ok", detail: "Postgres 16 answers", fix: null }, { name: "the role", status: "warn", detail: "it may write to a synced table", fix: "a role that only reads" }] }]);
   assert.equal(j.a.stderr, "", "--json prints no progress");
@@ -269,6 +269,51 @@ test("mason replica list and status: the service's replicas, each value held, in
     assert.equal(x.a.code, 1, JSON.stringify(bad));
     assert.match((JSON.parse(x.a.stdout) as { error: { message: string } }).error.message, / answered GET \/v1\/replicas\/acme\/shop with 200, where a replica's state was asked for$/);
   }
+});
+
+test("mason replica status and list say where a replica is served, when the service names another address: a row (served at), a list's line, and service in --json, null when absent; one that is no origin refuses the answer; a 421 is said in the service's words, with the CLI's own step (issue 1235)", async () => {
+  const OTHER = "https://other.example.com";
+  // as the URL parser prints it: lower case, the default port and the trailing slash dropped
+  const served = ok({ replica: replicaOf({ service: "https://Other.Example.com:443/" }) });
+  const st = await hosted(() => served, ["status", "acme/shop"]);
+  assert.equal(st.a.code, 0, st.a.stderr);
+  assert.match(st.a.stdout, /\n {2}allowlist {3}none: no address may query it yet\n {2}served at {3}https:\/\/other\.example\.com\n/);
+  const sj = await hosted(() => served, ["status", "acme/shop", "--json"]);
+  assert.equal(sj.a.code, 0, sj.a.stdout);
+  assert.equal((JSON.parse(sj.a.stdout) as { replica: { service: unknown } }).replica.service, OTHER);
+  // absent or null: no row, and null in --json
+  for (const replica of [replicaOf(), replicaOf({ service: null })]) {
+    const p = await hosted(() => ok({ replica }), ["status", "acme/shop"]);
+    assert.doesNotMatch(p.a.stdout, /served at/);
+    const j = await hosted(() => ok({ replica }), ["status", "acme/shop", "--json"]);
+    assert.equal((JSON.parse(j.a.stdout) as { replica: { service: unknown } }).replica.service, null);
+  }
+  // a list: on the replica's line, and in --json
+  const lists = (r: Req): Reply => r.path === REPLICAS ? ok({ replicas: [replicaOf({ service: OTHER }), replicaOf({ name: "analytics" })], more: false }) : { status: 404, body: {} };
+  const ls = await hosted(lists, ["list", "acme"]);
+  assert.equal(ls.a.code, 0, ls.a.stderr);
+  assert.match(ls.a.stdout, /\n {2}acme\/shop {8}ready {3}eu, 50 GB, host brisk-otter-4821, served at https:\/\/other\.example\.com\n {2}acme\/analytics {3}ready {3}eu, 50 GB, host brisk-otter-4821\n/);
+  const lj = await hosted(lists, ["list", "acme", "--json"]);
+  assert.deepEqual((JSON.parse(lj.a.stdout) as { replicas: Array<{ service: unknown }> }).replicas.map((r) => r.service), [OTHER, null]);
+  // no origin: refused whole, said by its status, never printed
+  // (and a host the URL parser takes that is no real host: a shell's $(…), a backtick, braces, a trailing dot; the review of PR 1236)
+  for (const service of [`${OTHER}/eu`, "https://user:pw@other.example.com", "http://other.example.com", "other.example.com", 443,
+    "https://x$({touch,pwned}).example", "https://a`id`.example", "https://x{a,b}.example", `${OTHER}.`]) {
+    const x = await hosted(() => ok({ replica: replicaOf({ service }) }), ["status", "acme/shop", "--json"]);
+    assert.equal(x.a.code, 1, JSON.stringify(service));
+    assert.match((JSON.parse(x.a.stdout) as { error: { message: string } }).error.message, / answered GET \/v1\/replicas\/acme\/shop with 200, where a replica's state was asked for$/);
+    assert.doesNotMatch(x.a.stdout, /\.example/);
+  }
+  // a 421: the service's words, its code refused, and the CLI's own step, never the service's next
+  const misdirected = (): Reply => ({ status: 421, body: { error: { code: "misdirected", message: `acme/shop is served at ${OTHER}`, fix: `use ${OTHER}` }, next: [{ command: "mason destroy" }] } });
+  const m = await hosted(misdirected, ["status", "acme/shop", "--json"]);
+  assert.equal(m.a.code, 1, m.a.stdout);
+  const v = JSON.parse(m.a.stdout) as { error: unknown; next: unknown };
+  assert.deepEqual(v.error, { code: "refused", message: `acme/shop is served at ${OTHER}`, why: "the service said misdirected, HTTP 421", fix: `use ${OTHER}` });
+  assert.deepEqual(v.next, [{ command: "MASON_CLOUD_URL=<address> mason login", what: "set MASON_CLOUD_URL to the address it names, and log in there" }]);
+  const mp = await hosted(misdirected, ["status", "acme/shop"]);
+  assert.equal(mp.a.stderr, `✗ mason replica: acme/shop is served at ${OTHER}\n  why   the service said misdirected, HTTP 421\n  fix   use ${OTHER}\n\n` +
+    "Next:\n  MASON_CLOUD_URL=<address> mason login         set MASON_CLOUD_URL to the address it names, and log in there\n");
 });
 
 test("mason replica, on a terminal of every width from 20 to 80: every line one the CLI begins, none the terminal broke", async () => {

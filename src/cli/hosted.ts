@@ -88,6 +88,10 @@ const MASK_PASSES = 4;
 /** What this process has printed of each held secret: the positions of its body every run shown covered (one command
  *  is one process, so this is what the command printed, in every field and stream). */
 const SHOWN = new Map<string, Set<number>>();
+/** A host as the URL parser prints a DNS name or an IPv4 address: labels of letters, digits and hyphens, never one empty. */
+const HOST = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+/** An IPv6 address as the URL parser prints it: in brackets, hex digits and colons alone. */
+const IPV6_LITERAL = /^\[[0-9a-f:]{2,39}\]$/;
 /** The hosts plain http may name: this machine. */
 const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
 
@@ -510,10 +514,17 @@ export async function call(service: Service, method: "GET" | "POST" | "DELETE", 
   if (o.json !== undefined) headers["Content-Type"] = "application/json";
   const body = o.form ? new URLSearchParams(o.form).toString() : o.json !== undefined ? JSON.stringify(o.json) : undefined;
   if (o.token) headers.Authorization = `Bearer ${o.token}`;
+  // A BODY IS SENT ONCE (issue 1235's review): fetch sends a request again by itself, on a new connection, after a 421,
+  // when its body can be sent again (none, or one made from a string). A body given as a stream cannot be, so it is not:
+  // a 421 to a deploy's POST is the service's answer, never the project sent twice. Its length is given, so the request
+  // on the wire is as before (Content-Length, never chunked). A request with no body (a GET) is still sent again once
+  // after a 421: to the same address, with the same login, asking the same thing
+  const bytes = body === undefined ? undefined : new TextEncoder().encode(body);
+  if (bytes !== undefined) headers["Content-Length"] = String(bytes.byteLength);
   let res: Response;
   try {
     res = await fetch(new URL(path, service.base), { method, headers, redirect: "manual", signal: AbortSignal.timeout(o.timeoutMs ?? REQUEST_MS),
-      ...(body !== undefined ? { body } : {}) });
+      ...(bytes !== undefined ? { body: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } }), duplex: "half" } : {}) });
   } catch (e) {
     return { message: `could not reach ${service.base}`, code: "failed", why: serviceText(reachError(e, o.timeoutMs ?? REQUEST_MS), 300, secrets),
       fix: `check this machine is online, and that MASON_CLOUD_URL names the service (it is ${service.base})`, next: [] };
@@ -611,8 +622,18 @@ export function serviceNext(status: number): NextStep[] {
  */
 export function serviceFailure(a: Answer, secrets: readonly string[], next: (status: number) => NextStep[] = serviceNext): Failure | null {
   if (a.status < 400 || !obj(a.json)) return null;
-  return failureShape(a.json.error, secrets, { code: codeOfStatus(a.status), said: (code) => `the service said ${code}, HTTP ${a.status}`, next: next(a.status) });
+  return failureShape(a.json.error, secrets, { code: codeOfStatus(a.status), said: (code) => `the service said ${code}, HTTP ${a.status}`,
+    next: a.status === MISDIRECTED ? [MISDIRECTED_STEP] : next(a.status) });
 }
+
+/** HTTP 421 Misdirected Request: the address asked does not serve what was asked for. Its words name the one that does. */
+export const MISDIRECTED = 421;
+/**
+ * WHAT TO RUN AFTER A 421, whatever the command: the CLI's own step. The address is a placeholder, never the service's
+ * value: the service's words say it, and a person sets it. The CLI never follows it by itself, so the login is never
+ * sent there unless the person points the CLI at it.
+ */
+export const MISDIRECTED_STEP: NextStep = ["MASON_CLOUD_URL=<address> mason login", "set MASON_CLOUD_URL to the address it names, and log in there"];
 
 /**
  * A FAILURE'S WORDS AS THE SERVICE SENDS THEM, `{ code, message, why?, fix? }`: message, why and fix each one line
@@ -665,6 +686,27 @@ export function pageUrl(service: Service, v: unknown, secrets: readonly string[]
   if (u.username || u.password) return null;
   const href = shown(u.href, 2048);
   return href === null ? null : { href };
+}
+
+/**
+ * AN ADDRESS THE SERVICE SAYS SERVES A REPLICA (`Replica.service`, docs/HOSTED-API.md): an origin alone, held as the
+ * base URL is (`serviceOf`) — https, or plain http only to this machine (`urlProblem`), with no user, password, path,
+ * query or fragment — and read as the URL parser prints it (`https://host[:port]`, a host in its `xn--` form, a default
+ * port dropped), so it is compared with `Service.base` as both are printed. What is printed is what is tested, as for a
+ * page (`pageUrl`): an origin that carries a secret, or that the held secrets' mask would change, is no address. Null
+ * when it is not one, which refuses the answer whole. The CLI never sends a request to it: it is said, never followed.
+ */
+export function serviceAddress(v: unknown, secrets: readonly string[]): string | null {
+  if (!str(v, 2048)) return null;
+  let u: URL;
+  try { u = new URL(v); } catch { return null; }
+  if (u.username || u.password || urlProblem(u) !== null || u.pathname !== "/" || u.search || u.hash) return null;
+  // A REAL HOST ALONE (the review of PR 1236): the URL parser takes `$ ( ) { } , ; & ' " ! * =` and a backtick in a host,
+  // so `https://x$({touch,pwned}).example` was an origin, and a shell ran it from the fix line. A DNS name (letters,
+  // digits and hyphens, in labels of 63 at most, no empty one: so no trailing dot) or an IP literal, else no address
+  if (!HOST.test(u.hostname) && !IPV6_LITERAL.test(u.hostname)) return null;
+  const origin = u.origin;
+  return carriesSecret(origin, secrets) || maskSecrets(origin, secrets) !== origin || serviceText(origin, 300) !== origin ? null : origin;
 }
 
 /**
