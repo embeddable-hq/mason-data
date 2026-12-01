@@ -64,7 +64,7 @@ Next:
   const v = JSON.parse(j.a.stdout) as Record<string, unknown>;
   assert.deepEqual(Object.keys(v), ["replica", "already", "next"]);
   assert.equal(v.already, false);
-  assert.deepEqual(v.replica, { ...replicaOf(), page: null, mason: { version: "0.8.3", latest: "0.8.3", next: null } });
+  assert.deepEqual(v.replica, { ...replicaOf(), page: null, service: null, mason: { version: "0.8.3", latest: "0.8.3", next: null } });
 });
 
 test("mason replica upgrade to a newer release line: the version installed is said, and what starts it — a deploy of a project pinned to its line", async () => {

@@ -204,7 +204,7 @@ export const DEPLOY: CommandSpec & { needs: "files" } = {
   version, or whose answer cannot be read, leaves the check to the replica, which refuses such a project itself;
   a JSON answer that carries the login's token, or a token's shape, anywhere (its words included) is refused,
   and nothing is sent.
-  When the service says another address serves the replica (or answers 421), nothing is sent: it says both
+  When its answer says another address serves the replica (or it answers 421), nothing is sent: it says both
   addresses and the way out, MASON_CLOUD_URL=<address> mason login, then mason deploy again with that
   MASON_CLOUD_URL set. It never sends the project or the login to that address by itself.
 
