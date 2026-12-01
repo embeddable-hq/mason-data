@@ -167,13 +167,32 @@ export const ASKED_SYNC_FORMS = `${FOLLOW_DEFAULT} (the file's, for all tables),
 
 /**
  * A SYNC ASKED OF ONE TABLE, read by ONE grammar at both entrances (`mason add --sync`, `/api/pick`'s `sync`): `default`,
- * or a `sync:` value as the file reads it (`parseSync`). A wrong one says every form, `default` included.
+ * or a `sync:` value as the file reads it (`parseSync`). A wrong one says every form, `default` included, with a `did you
+ * mean` that may be `default`. Only plain spaces and tabs are trimmed or separate its words: a value typed on a command
+ * line or sent by a page holds no other white space by accident (a no-break space pasted from a document is refused,
+ * never read as a space).
  */
 export function parseAskedSync(v: unknown): AskedSync | { problem: string } {
-  if (typeof v === "string" && v.trim() === FOLLOW_DEFAULT) return { mode: "default" };
-  const s = parseSync(v);
-  return "problem" in s ? { problem: s.problem.replace(SYNC_FORMS, ASKED_SYNC_FORMS) } : s;
+  if (typeof v !== "string") return withAskedForms(parseSync(v));
+  const odd = [...v].find((c) => /\s/u.test(c) && c !== " " && c !== "\t");
+  if (odd !== undefined) {
+    return { problem: `${JSON.stringify(v)} holds a space that is not a plain space (U+${odd.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}): write ${ASKED_SYNC_FORMS}, with plain spaces` };
+  }
+  const t = v.replace(/^[ \t]+|[ \t]+$/g, "");
+  const words = t.split(/[ \t]+/);
+  const mode = words[0]!, rest = words.slice(1).join(" ");
+  if (mode === FOLLOW_DEFAULT) {
+    if (rest === "") return { mode: "default" };
+    // what follows it, when it reads as a sync of its own (`default poll 1h`, `default 1h`): offered as the other way
+    const meant = [rest, `poll ${rest}`].find((x) => !("problem" in parseSync(x)));
+    return { problem: `default takes nothing after it: write default alone (the file's sync, for all tables)${meant === undefined ? "" : `, or ${meant}`}` };
+  }
+  // a mode closest to `default` (DEFAULT, defualt): said as such, as the file's grammar says `off` for OFF
+  if (t !== "" && closest(mode, [...MODES, FOLLOW_DEFAULT]) === FOLLOW_DEFAULT) return { problem: `${mode} is not a sync — did you mean \`default\`? Write ${ASKED_SYNC_FORMS}` };
+  return withAskedForms(parseSync(t === "" ? v : t));
 }
+const withAskedForms = (s: TableSync | { problem: string }): TableSync | { problem: string } =>
+  "problem" in s ? { problem: s.problem.replace(SYNC_FORMS, ASKED_SYNC_FORMS) } : s;
 
 /** an asked sync as it is written on a command line or in `/api/pick`'s body: `default`, `off`, `poll 30s` */
 export const askedText = (s: AskedSync): string => s.mode === "default" ? FOLLOW_DEFAULT : syncText(s);

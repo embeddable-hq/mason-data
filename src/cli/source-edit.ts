@@ -16,7 +16,7 @@ import * as path from "node:path";
 import type { Failure, FailureCode } from "./command.ts";
 import type { SourceTable } from "./preflight.ts";
 import { addedTables, catalogTable, chooseColumns, clashReason, copiedColumns, declaredReferences, editProblem, effectiveSync, entryComments, entryFields, entryName, entryProblems, everyColumnLeavesOut, findEntry, noKeyReason, parseSourceText, sourceFailure, sourceFileNames, sourcesDir,
-  referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
+  referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withFileSync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
   type Reference, type TableEntry, type WrittenEntry } from "./sources.ts";
 import { BIG_TABLE_ROWS, COSTLY_POLL_ROWS, COSTLY_POLL_SECONDS, syncText, type AskedSync, type TableSync } from "../lib/table-sync.ts";
 import { projectWriteRefusal } from "./project.ts";
@@ -54,8 +54,8 @@ const uncheckedEdit = (root: string, file: string, what: string, byHand: string)
  * lines cut on purpose (`dropped`). Else nothing is written, and the edit is refused with what to write by hand
  * (`byHand`). An edit that cannot be checked never reports success.
  */
-function writeChecked(at: EditTarget, text: string, expected: readonly TableEntry[], byHand: string, dropped: readonly string[] = []): void {
-  const problem = editProblem({ text: at.text, parsed: at.parsed }, text, expected, dropped);
+function writeChecked(at: EditTarget, text: string, expected: readonly TableEntry[], byHand: string, dropped: readonly string[] = [], top?: { sync: TableSync }): void {
+  const problem = editProblem({ text: at.text, parsed: at.parsed }, text, expected, dropped, top);
   if (problem !== null) throw uncheckedEdit(at.root, at.file, problem, byHand);
   fs.writeFileSync(at.file, text);
 }
@@ -568,4 +568,107 @@ export function removeEntries(at: EditTarget, db: EditCatalog, names: readonly s
   writeChecked(at, out, expected, `delete the entries of ${entries.map((e) => `tables.${e.name}`).join(", ")}` +
     (referencesRemoved.length ? `, and the references to ${entries.length === 1 ? "it" : "them"} in ${[...new Set(referencesRemoved.map((x) => `tables.${entryName(x.table)}.references`))].join(", ")}` : ""), dropped);
   return { removed: [...new Set(gone)], file: at.file, referencesRemoved };
+}
+
+// ------------------------------------------------------------------ the sync for all tables (issue 1218)
+
+/** A table the sync for all tables would change, or a big table it would poll, as the web page lists it before saving. */
+export interface SyncForAllTable {
+  table: string;
+  /** its sync now and after the save, as the file writes it, and where each comes from (`effectiveSync`) */
+  now: { value: string; from: "entry" | "file" | "default" };
+  after: { value: string; from: "entry" | "file" | "default" };
+  /** the catalog's row estimate and size, or null */
+  rows: number | null; bytes: number | null;
+  /** over BIG_TABLE_ROWS, and the new sync would poll it: it keeps its sync unless it is ticked (`big`) */
+  big: boolean;
+  /** a big table not ticked: it keeps its sync, written on its own entry; its `after` is its `now` */
+  kept: boolean;
+  /** what a poll at the new interval costs the database, for a big table (`pollLoad`), else null */
+  cost: PollLoad | null;
+  /** WHAT IT READS RIGHT AWAY: a table whose sync changes is read once at once, a scan of the whole table on the database
+   *  (src/duck/sync.ts: a changed sync is caught up by one poll) — its rows and how long that scan takes (`pollLoad`'s
+   *  `rows`, `scanSeconds` and `basis`); null for a table whose sync does not change, or whose rows are not known */
+  firstPoll: PollLoad | null;
+}
+
+/** What setting the sync for all tables does (`GET /api/sync-all`, before saving; `POST /api/sync-all`, saved). */
+export interface SyncForAll {
+  /** the sync asked, as the file writes it, and the file's top `sync:` now (`from: default`: none written, so off) */
+  sync: string;
+  now: { value: string; from: "file" | "default" };
+  /** the tables with a `sync:` of their own (they keep it unless `switchOwn`) */
+  own: string[];
+  switchOwn: boolean;
+  /** every table whose sync changes, and every big table the sync asked would poll (ticked or kept) */
+  tables: SyncForAllTable[];
+  /** how many tables' sync changes */
+  changed: number;
+  /** the file says so already: nothing is written */
+  already: boolean;
+  /** the sources file, absolute */
+  file: string;
+}
+
+/** A poll's whole-table scan, whatever the interval: what reading a table once costs (`firstPoll`). */
+const ONE_SCAN: Extract<TableSync, { mode: "poll" }> = { mode: "poll", every: "1d", seconds: 86_400 };
+
+/**
+ * THE SYNC FOR ALL TABLES, PLANNED (issue 1218): the file's top `sync:` set to `o.sync` (Off or a poll: Live for all
+ * tables is not offered here yet), and what that does to each table, decided in ONE place for the page's list and the
+ * write. A table with a `sync:` of its own keeps it, unless `o.switchOwn` takes it off. A table over BIG_TABLE_ROWS that
+ * the new sync would poll keeps the sync it has, written on its own entry, unless `o.big` names it — as `mason add`
+ * writes `sync: off` for a big table under a polling file: a poll scans the whole table on the database each time.
+ */
+export function planSyncForAll(file: SourceFile, db: Pick<EditCatalog, "tables" | "measured">, o: { sync: TableSync; switchOwn: boolean; big: readonly string[] }):
+  { plan: Omit<SyncForAll, "already" | "file">; entries: TableEntry[] } {
+  if (o.sync.mode === "replication") throw new Refusal(400, "Live for all tables is not offered here yet: set Live on each table, or write sync: replication at the top of the sources file");
+  const unknown = o.big.filter((t) => !file.tables.some((e) => e.table === t));
+  if (unknown.length) throw new Refusal(400, `big names ${unknown.join(", ")}, which the sources file does not sync`);
+  const top = effectiveSync(file, undefined);
+  const after: SourceFile = { ...file, sync: o.sync };
+  const tables: SyncForAllTable[] = [];
+  const entries = file.tables.map((e) => {
+    const t = db.tables.find((x) => x.source === e.table);
+    const now = effectiveSync(file, e);
+    // its own sync: taken off when asked (`switchOwn`), else as it is
+    const next = { ...e, sync: e.sync !== null && o.switchOwn ? null : e.sync };
+    let then = effectiveSync(after, next);
+    const changes = syncText(then.sync) !== syncText(now.sync);
+    const big = changes && then.sync.mode === "poll" && t !== undefined && t.rows !== null && t.rows > BIG_TABLE_ROWS;
+    const kept = big && !o.big.includes(e.table);
+    // a big table not ticked keeps the sync it has, on its own entry (nothing written when it is its own already)
+    const written = kept ? { ...e, sync: now.sync } : next;
+    if (kept) then = effectiveSync(after, written);
+    const measured = db.measured?.(e.table) ?? null;
+    if (changes || big) {
+      tables.push({ table: e.table, now: { value: syncText(now.sync), from: now.from }, after: { value: syncText(then.sync), from: then.from },
+        rows: t?.rows ?? null, bytes: t?.bytes ?? null, big, kept,
+        cost: big && o.sync.mode === "poll" && t !== undefined ? pollLoad(t, o.sync, measured) : null,
+        firstPoll: !kept && t !== undefined ? pollLoad(t, ONE_SCAN, measured) : null });
+    }
+    return written;
+  });
+  return { plan: { sync: syncText(o.sync), now: { value: syncText(top.sync), from: top.from === "file" ? "file" : "default" },
+    own: file.tables.filter((e) => e.sync !== null).map((e) => e.table), switchOwn: o.switchOwn, tables, changed: tables.filter((x) => !x.kept).length }, entries };
+}
+
+/**
+ * THE SYNC FOR ALL TABLES, WRITTEN: the file's top `sync:` (`withFileSync`) and each entry `planSyncForAll` changes — its
+ * own `sync:` taken off, or a kept big table's written — each line alone, every other byte as it was, read back before
+ * it is written (`writeChecked`). The one writer of the sources file, as `addEntry` is: a project whose files are
+ * read-only is refused before (`sourceToEdit`).
+ */
+export function setSyncForAll(at: EditTarget, db: EditCatalog, o: { sync: TableSync; switchOwn: boolean; big: readonly string[] }): SyncForAll {
+  othersHold(at, db, [], "set the sync for all tables");
+  const { plan, entries } = planSyncForAll(at.parsed, db, o);
+  const changedEntries = entries.filter((e, i) => JSON.stringify(e.sync) !== JSON.stringify(at.parsed.tables[i]!.sync));
+  const already = at.parsed.sync !== null && syncText(at.parsed.sync) === plan.sync && changedEntries.length === 0;
+  if (!already) {
+    let r: { text: string } | { problem: string } = withFileSync(at.text, o.sync);
+    for (const e of changedEntries) if (!("problem" in r)) r = withEntrySync(r.text, e, e.sync);
+    if ("problem" in r) throw new Refusal(409, `${path.relative(at.root, at.file)} cannot be edited: ${r.problem}`);
+    writeChecked(at, r.text, entries, [`write sync: ${plan.sync} at the top`, ...changedEntries.map((e) => `write its entry as ${entryLine(e)}`)].join(", and "), [], { sync: o.sync });
+  }
+  return { ...plan, already, file: at.file };
 }

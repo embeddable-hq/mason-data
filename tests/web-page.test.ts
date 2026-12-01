@@ -617,14 +617,14 @@ test("the tables: each of the database's, added, not added or cannot be added wi
   const text = textOf(html);
   // TWO tables, Added over Not added: an added table shows its sync columns, one not added its rows and key; seven short
   // columns, whatever is long (a reason, an error, a copy's words, a Remove's question) a line of its own under the row
-  assert.match(text, /^Added \(3\) Table State Rows Key Columns Sync Last sync Size public\.customers /);
+  assert.match(text, /^Sync for all tables: Off Added \(3\) Table State Rows Key Columns Sync Last sync Size public\.customers /);
   assert.equal([...html.matchAll(/<table /g)].length, 2, "two tables: Added, then Not added");
   const listed = [...html.matchAll(/<th scope="row" class="name"><code class="name" title="([^"]*)">/g)].map((m) => m[1]);
   assert.equal(new Set(listed).size, 7, "each table listed once");
   assert.match(text, /public\.customers Synced 100% 1,200 key id All columns Choose… View events Sync now Remove All columns Sync… public\.orders /, "every added table has its bar: 100% once copied");
   assert.equal([...html.matchAll(/<span class="indicator (\w+)"><span class="dot" aria-hidden="true"><\/span>([^<]*)<\/span>/g)].map((m) => `${m[1]} ${m[2]}`).join(", "),
     "ok Synced, ok Synced, ok Synced, unknown Not added, unknown Not added, unknown Not added, unknown Not added", "a state is a dot AND the CLI's word");
-  assert.match(html, /^<h3 class="list-h">Added <span class="dim">\(3\)<\/span><\/h3><div class="list"><table class="catalog">/, "Added: its heading and count over its card");
+  assert.match(html, /^<p class="sync-all">.*?<\/p><h3 class="list-h">Added <span class="dim">\(3\)<\/span><\/h3><div class="list"><table class="catalog">/, "Added: its heading and count over its card");
   assert.match(html, /<\/table><\/div><h3 class="list-h">Not added <span class="dim">\(4\)<\/span><\/h3><div class="list"><table class="catalog not-added">/, "Not added under it, a card of its own");
   assert.match(text, /public\.audit Not added ~50 rows key id Add Columns… public\.accounts /);
   assert.match(text, /public\.event_log Not added ~900 rows no key Name its key… cannot be added as it is: no primary key: name the columns that tell its rows apart, mason add event_log --key tenant_id,id \(its unique index event_log_tenant_id_id_key\) public\.staging /);
@@ -963,7 +963,7 @@ test("a project deployed read-only (MASON_PROJECT_READONLY=1): the state the run
 // ------------------------------------------------------------------ a read-only page (MASON_UI_READ_ONLY=1, issue 747)
 
 /** Every control a page wrote that sends a change (src/web/pages/*.js): a button or a form by its marker. */
-const WRITE_CONTROLS = ["data-sync-table", "data-remove-table", "data-confirm-remove-table", "data-add-table", "data-choose", "data-choose-sync", 'id="add-user"', "data-remove=", "data-confirm-remove=",
+const WRITE_CONTROLS = ["data-sync-table", "data-remove-table", "data-confirm-remove-table", "data-add-table", "data-choose", "data-choose-sync", "data-choose-sync-all", 'id="add-user"', "data-remove=", "data-confirm-remove=",
   "data-disable=", "data-confirm-disable=", "data-enable=", "data-ask-cancel", "data-confirm-cancel", "data-share-open", "data-share-stop"];
 /** The buttons a read-only page may write: each only shows, copies or moves what is shown, and sends no change. */
 const VIEW_BUTTONS = /^data-(copy|dismiss-[a-z-]+|pop-close|sort-table|sort-key|show-more|show-all|refresh-range|older|newest|open)$/;
@@ -1066,7 +1066,7 @@ test("a read-only page that still edits its tables (pageReadOnlyAllow: [tables])
   assert.ok(!textOf(shown.all).includes("Tables are not added"), "Tables says nothing is refused");
   for (const control of ["data-add-table", "data-choose", "data-sync-table", "data-remove-table"]) assert.ok(shown.all.includes(control), `the app: ${control}`);
   // BY RULE over every page the app wrote: every button but the Tables page's own only shows, copies or moves what is shown
-  const TABLE_BUTTONS = /^data-(add-table|choose|choose-sync|sync-table|remove-table)$/;
+  const TABLE_BUTTONS = /^data-(add-table|choose|choose-sync|choose-sync-all|sync-table|remove-table)$/;
   for (const control of WRITE_CONTROLS.filter((c) => !TABLE_BUTTONS.test(c.replace(/=$/, "")))) assert.ok(!shown.all.includes(control), control);
   const buttons = [...shown.all.matchAll(/<button\b([^>]*)>/g)].map((m) => [...m[1]!.matchAll(/\b(data-[a-z-]+)/g)].map((d) => d[1]!).filter((d) => d !== "data-room"));
   for (const data of buttons) assert.ok(data.length > 0 && data.every((d) => VIEW_BUTTONS.test(d) || TABLE_BUTTONS.test(d)), `a button that may send a change: ${data.join(" ")}`);
@@ -3264,11 +3264,11 @@ test("Tables: each added table's state, rows, last sync and its age, how long it
   const renderTables = fn<[unknown, Record<string, unknown>?], string>("renderTables");
   const html = renderTables(SYNCED, { sizes: USAGE });
   const text = textOf(html);
-  assert.match(text, /^Added \(3\) Table State Rows Key Columns Sync Last sync Size /);
+  assert.match(text, /^Sync for all tables: Off Added \(3\) Table State Rows Key Columns Sync Last sync Size /);
   assert.match(text, /public\.customers Synced 100% 1,200 key id All columns Choose… 30 s ago took 0\.4 s 512\.0 KiB View events Sync now Remove /);
   assert.match(text, /public\.orders Failed 100% ~2,000,000 rows key id All columns Choose… 65 min ago took 63 s View events Sync now Remove All columns Sync… poll: connection reset the whole error poll: connection reset the sync tries it again in 5 s /);
   // a copy served but not kept current: its amber bar, and the words mason status prints after it, under the row
-  assert.match(text, /public\.events Synced 100% 30,000,000 key id All columns Off \(all tables\) 2 min ago took 13 min 3\.0 GiB View events Sync now Remove All columns Sync: Off \(all tables\) Not added \(1\) Table State Rows Key Last sync Size public\.audit /, "a table whose sync is off is synced, its age its Last sync");
+  assert.match(text, /public\.events Synced 100% 30,000,000 key id All columns Off , all tables 2 min ago took 13 min 3\.0 GiB View events Sync now Remove All columns Sync: Off , all tables Not added \(1\) Table State Rows Key Last sync Size public\.audit /, "a table whose sync is off is synced, its age its Last sync");
   assert.match(text, /public\.audit Not added ~50 rows key id Add Columns… /, "a table not added has no sync, and is in the Not added list");
   assert.equal([...html.matchAll(/<table /g)].length, 2);
   // the last sync is an age, its UTC time in a title; rows, age, span and size are mono and right-aligned
@@ -3371,7 +3371,7 @@ test("Tables: what a sync did is said as mason sync says it, beside its Sync; a 
   run.answers.set("GET api/state", answer(withSync({ ...started, state: "synced", endedAt: "2026-10-27T09:05:31.000Z", answer: answered })));
   await app.poll();
   // the button says it in its own room, and what the sync did is said beside it, as mason sync prints it
-  assert.match(textOf(app.view().tables!), /public\.events Synced .* Synced ✓ Remove All columns Sync: Off \(all tables\) Not added \(1\) Table State Rows Key Last sync Size public\.audit /);
+  assert.match(textOf(app.view().tables!), /public\.events Synced .* Synced ✓ Remove All columns Sync: Off , all tables Not added \(1\) Table State Rows Key Last sync Size public\.audit /);
   assert.match(app.view().tables!, /<button type="button" class="small" data-sync-table="public\.events" data-room="Syncing…">Synced ✓<\/button>/);
   assert.equal(textOf(popOf(app.view().tables!, "act-tables-public.events")), "Synced public.events: 34 added, ~1,200 updated, 5 deleted. public.events 34 added, ~1,200 updated, 5 deleted, 30,001,229 rows now · 8.5 s public.events's sync is off, so it stays as it is now until you press Sync now again. Dismiss");
   app.dismissSynced();
@@ -3468,9 +3468,9 @@ test("Tables: while the page's Sync now of a table runs, its State says Syncing 
 
 test("Tables: the search box narrows both lists and Failed only lists the failed tables alone, kept across polls; a form open keeps its table and its list still", async () => {
   const renderTables = fn<[unknown, Record<string, unknown>?], string>("renderTables");
-  assert.match(textOf(renderTables(CATALOG_STATE, { filter: "ORD" })), /^1 with “ORD” in the name Added \(1\) Table State Rows Key Columns Sync Last sync Size public\.orders Synced 100% 2,000,000 key id All columns Choose… View events Sync now Remove .* Not added \(0\) No table that is not added has “ORD” in its name\./);
+  assert.match(textOf(renderTables(CATALOG_STATE, { filter: "ORD" })), /^Sync for all tables: Off 1 with “ORD” in the name Added \(1\) Table State Rows Key Columns Sync Last sync Size public\.orders Synced 100% 2,000,000 key id All columns Choose… View events Sync now Remove .* Not added \(0\) No table that is not added has “ORD” in its name\./);
   assert.equal(renderTables(CATALOG_STATE, { filter: "" }), renderTables(CATALOG_STATE), "nothing typed: every table, as before");
-  assert.match(textOf(renderTables(CATALOG_STATE, { filter: "zzz", choosing: "public.audit", columns: columnsOf("public.audit") })), /^1 with “zzz” in the name .* public\.audit Not added ~50 rows key id Add Columns… The columns to sync/, "the table whose form is open stays");
+  assert.match(textOf(renderTables(CATALOG_STATE, { filter: "zzz", choosing: "public.audit", columns: columnsOf("public.audit") })), /^Sync for all tables: Off 1 with “zzz” in the name .* public\.audit Not added ~50 rows key id Add Columns… The columns to sync/, "the table whose form is open stays");
   assert.match(textOf(renderTables(SYNCED, { filter: "nope" })), /Added \(0\) No added table's name has “nope”\. Not added \(0\) No table that is not added has “nope” in its name\./);
   // the search is over both lists; Failed only lists the failed tables alone, and no list of the tables not added
   const names = (html: string) => [...html.matchAll(/<th scope="row" class="name"><code class="name" title="([^"]*)">/g)].map((m) => m[1]);
@@ -4494,7 +4494,7 @@ test("Tables: in replication mode each added table's stream state is a column, i
   const html = renderTables(st, { now: NOW });
   const text = textOf(html);
   // the stream state is a line under each added table's row, never a column: what it says is long
-  assert.match(text, /^Added \(\d+\) Table State Rows Key Columns Sync Last sync Size public\.customers /);
+  assert.match(text, /^Sync for all tables: Off Added \(\d+\) Table State Rows Key Columns Sync Last sync Size public\.customers /);
   const { tables } = fn<[unknown, number], { tables: Array<[string, string]> }>("streamRows")(STREAM, NOW);
   for (const [t, words] of tables.filter(([t]) => ["public.customers", "public.orders", "public.events"].includes(t))) assert.ok(text.includes(words), `${t}: ${words}`);
   assert.match(text, /public\.customers Synced .* streamed · 1,000 added, 200 updated, 4 deleted this run /);
@@ -4543,7 +4543,7 @@ test("Tables: the cards are the tables added of all, those synced, those failed 
 test("Tables: nothing added is the empty state under Added, over the Not added list that still offers Add; a stream's column is in the same table", () => {
   const renderTables = fn<[unknown, Record<string, unknown>?], string>("renderTables");
   const html = renderTables(NONE);
-  assert.match(html, /^<h3 class="list-h">Added <span class="dim">\(0\)<\/span><\/h3><p class="empty">No table added yet\. Add one from the list below\.<\/p><h3 class="list-h">Not added <span class="dim">\(\d+\)<\/span><\/h3><div class="list">/, "one quiet line under Added, over the list");
+  assert.match(html, /^<p class="sync-all">.*?<\/p><h3 class="list-h">Added <span class="dim">\(0\)<\/span><\/h3><p class="empty">No table added yet\. Add one from the list below\.<\/p><h3 class="list-h">Not added <span class="dim">\(\d+\)<\/span><\/h3><div class="list">/, "one quiet line under Added, over the list");
   assert.match(renderTables({ ...NONE, pageReadOnly: "read-only here" }), /<p class="empty">No table added yet\. The tables to sync are set in the sources file\.<\/p>/);
   assert.match(html, /data-add-table="public\.customers"/, "the list is still there to add from");
   assert.doesNotMatch(renderTables(SYNCED, { sizes: USAGE }), /class="empty"/);
@@ -6521,8 +6521,8 @@ test("Tables: an added table's columns and its sync are columns of the list, Col
   // where it comes from (issue 1217): customers' entry has no sync: of its own, so it follows the one for all tables
   const off = (CATALOG_STATE.tables as unknown as Array<Record<string, unknown>>).map((t) => t.table === "public.customers" ? { ...t, kept: { by: "poll", sync: { mode: "off" }, syncedAt: null, nextAt: null } } : t);
   const offRow = rowOf(renderTables({ ...CATALOG_STATE, tables: off }), "public.customers");
-  assert.match(cellOf(offRow, "sync"), />Off <span class="sync-from">\(all tables\)<\/span><\/button>$/);
-  assert.match(noteOf(offRow), /id="sync-note-tables-public\.customers"[^>]*>Sync: Off <span class="sync-from">\(all tables\)<\/span><\/button>/);
+  assert.match(cellOf(offRow, "sync"), />Off<span class="sync-from"><span class="sr">, <\/span>all tables<\/span><\/button>$/);
+  assert.match(noteOf(offRow), /id="sync-note-tables-public\.customers"[^>]*>Sync: Off<span class="sync-from">, all tables<\/span><\/button>/);
   // the note keeps the long words: the progress, the error, the stream (held by the tests of each); a row whose note then
   // says nothing but its folds is still written
   assert.ok(!/what-copy|class="err"|class="stream/.test(note), "customers is synced: nothing long to say");
@@ -6553,8 +6553,8 @@ test("Tables: an added table's columns and its sync are columns of the list, Col
   assert.match(noteOf(ro), /<span class="fold f-cols"><span class="syncnow dim"[^>]*>All columns<\/span><\/span>/);
   assert.ok(!noteOf(ro).includes("f-sync"), "nothing of a sync the run does not say");
   const roOff = rowOf(renderTables({ ...CATALOG_STATE, tables: off, sourcesReadOnly: why, sourcesReadOnlyKind: "deployed" }), "public.customers");
-  assert.equal(cellOf(roOff, "sync"), `<span class="syncnow dim" title="This server&#39;s sources file can&#39;t be changed from here.">Off <span class="sync-from">(all tables)</span></span>`);
-  assert.match(noteOf(roOff), /<span class="fold f-sync"><span class="syncnow dim"[^>]*>Sync: Off <span class="sync-from">\(all tables\)<\/span><\/span><\/span>/);
+  assert.equal(cellOf(roOff, "sync"), `<span class="syncnow dim" title="This server&#39;s sources file can&#39;t be changed from here.">Off<span class="sync-from"><span class="sr">, </span>all tables</span></span>`);
+  assert.match(noteOf(roOff), /<span class="fold f-sync"><span class="syncnow dim"[^>]*>Sync: Off<span class="sync-from">, all tables<\/span><\/span><\/span>/);
   // ITS SYNC CHOICE AND ITS COLUMN FORM, OPENED: a popover anchored to the control in the column, or to the one in the
   // note where the column gave way; no row, no cell added
   const rowsOf = (h: string) => [...withoutPops(h).matchAll(/<tr\b[^>]*>/g)].length;

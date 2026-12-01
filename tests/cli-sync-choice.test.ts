@@ -302,7 +302,7 @@ test("Same as all tables (issue 1217): the choice says the sync for all tables; 
     assert.deepEqual((await syncOf("public.orders")).sync, { value: "poll 1h", from: "file" });
     // the state says it has no sync: of its own, beside the sync for all tables
     const state = JSON.parse((await call("GET", "/api/state")).text) as { source: { sync: unknown }; tables: Array<{ table: string; entry?: { sync?: unknown } }> };
-    assert.deepEqual(state.source.sync, { default: "poll 1h", written: true });
+    assert.deepEqual(state.source.sync, { default: "poll 1h", written: true, own: 0 });
     assert.equal(state.tables.find((t) => t.table === "public.orders")!.entry!.sync, null);
     // the file's changes: the table follows it, to off when the file writes none
     fs.writeFileSync(sourceFile, top("poll 15m"));
@@ -320,7 +320,7 @@ test("Same as all tables (issue 1217): the choice says the sync for all tables; 
     // a wrong sync names default among the forms
     const wrong = await save("public.orders", "defualt");
     assert.equal(wrong.status, 400);
-    assert.match(JSON.parse(wrong.text).failure.message, /write default \(the file's, for all tables\), off, poll <interval>/);
+    assert.match(JSON.parse(wrong.text).failure.message, /defualt is not a sync — did you mean `default`\? Write default \(the file's, for all tables\), off, poll <interval>/);
   } finally { fs.writeFileSync(sourceFile, FILE_TEXT); }
 });
 
@@ -394,6 +394,53 @@ test("saving Live holds a named publication to the columns of the entry the edit
     checkedColumns.length = 0;
     await syncOf("public.orders2");
     assert.deepEqual(checkedColumns, [["id", "status"]]);
+  } finally { fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
+test("the sync for all tables over HTTP (issue 1218): GET /api/sync-all says the choices, GET with a sync what saving it does, POST writes the top sync: alone; a big table kept on its own entry unless ticked; read-only refused, nothing written", async () => {
+  const text = FILE_TEXT.replace("tables:\n", "sync: off\ntables:\n").replace("  orders: {}\n", "  orders:\n    sync: poll 5m\n");
+  try {
+    fs.writeFileSync(sourceFile, text);
+    const choices = await call("GET", "/api/sync-all");
+    assert.equal(choices.status, 200, choices.text);
+    const c = JSON.parse(choices.text);
+    assert.deepEqual([c.now, c.own, c.polls], [{ value: "off", from: "file" }, ["public.orders"], ["poll 5m", "poll 15m", "poll 1h", "poll 1d"]]);
+    // what saving every hour would do: events (40,000,000 rows) kept unless ticked, the others listed with their first read
+    const plan = await call("GET", "/api/sync-all?sync=poll%201h");
+    assert.equal(plan.status, 200, plan.text);
+    const p = JSON.parse(plan.text);
+    assert.deepEqual(p.tables.map((x: { table: string; big: boolean; kept: boolean }) => [x.table, x.big, x.kept]),
+      [["public.events", true, true], ["public.logs", false, false], ["public.audit", false, false]]);
+    assert.equal(p.changed, 2);
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), text, "a GET writes nothing");
+    const ticked = JSON.parse((await call("GET", "/api/sync-all?sync=poll%201h&switchOwn=1&big=public.events")).text);
+    assert.deepEqual(ticked.tables.map((x: { table: string; kept: boolean; after: { value: string } }) => [x.table, x.kept, x.after.value]),
+      [["public.orders", false, "poll 1h"], ["public.events", false, "poll 1h"], ["public.logs", false, "poll 1h"], ["public.audit", false, "poll 1h"]]);
+    // saved: the top sync: and the big table's own entry, nothing else; the state says the sync for all tables now
+    const saved = await call("POST", "/api/sync-all", { body: { sync: "poll 1h", switchOwn: false, big: [] } });
+    assert.equal(saved.status, 200, saved.text);
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), text.replace("sync: off\n", "sync: poll 1h\n").replace("  events: {}\n", "  events:\n    sync: off\n"));
+    const body = JSON.parse(saved.text);
+    assert.deepEqual([body.sync, body.changed, body.already, body.state.source.sync], ["poll 1h", 2, false, { default: "poll 1h", written: true, own: 2 }]);
+    // a wrong body: refused in the grammar's words, nothing written
+    const wrong = await call("POST", "/api/sync-all", { body: { sync: "polling" } });
+    assert.equal(wrong.status, 400);
+    assert.match(JSON.parse(wrong.text).failure.message, /polling is not a sync — did you mean `poll`\?/);
+    // MASON_PROJECT_READONLY=1: refused, nothing written
+    process.env.MASON_PROJECT_READONLY = "1";
+    const before = fs.readFileSync(sourceFile, "utf8");
+    try {
+      const r = await call("POST", "/api/sync-all", { body: { sync: "off" } });
+      assert.equal(r.status, 409);
+      assert.match(JSON.parse(r.text).failure.message, /MASON_PROJECT_READONLY/);
+      assert.equal(fs.readFileSync(sourceFile, "utf8"), before);
+    } finally { delete process.env.MASON_PROJECT_READONLY; }
+    // a page under MASON_UI_READ_ONLY=1 never saves it, unless its tables are its own (MASON_UI_READ_ONLY_ALLOW=tables)
+    ctx.pageReadOnly = true;
+    try {
+      assert.equal((await call("POST", "/api/sync-all", { body: { sync: "off" } })).status, 403);
+      assert.equal(fs.readFileSync(sourceFile, "utf8"), before);
+    } finally { ctx.pageReadOnly = false; }
   } finally { fs.writeFileSync(sourceFile, FILE_TEXT); }
 });
 

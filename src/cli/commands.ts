@@ -124,8 +124,9 @@ export interface RunState {
     /** the same, relative to the project's root (src/cli/sources.ts shownPath): what mason status and the web page show,
      *  which never shows an absolute path; absent from a run before it was said */
     shownFile?: string | null;
-    /** every table's sync unless its entry says its own: the file's top `sync:` (`written`), else the default, off */
-    sync?: { default: string; written: boolean };
+    /** every table's sync unless its entry says its own: the file's top `sync:` (`written`), else the default, off;
+     *  `own`, how many entries say their own (absent from a run before it was said, issue 1218) */
+    sync?: { default: string; written: boolean; own?: number };
     /** replication mode: its slot and publication (`owned`: Mason's own; else named, only read) */
     replication?: { slot: string; publication: string; owned: boolean } };
   warnings: string[];
@@ -1369,7 +1370,7 @@ const ADD_USAGE = `usage: mason add <table>… [--columns <column>,…] [--inclu
                       table at a time; polled or off: logical replication cannot apply a change by them)
   --sync <sync>       how it is kept current after its first sync, written on its entry: off, "poll 30s" or replication;
                       or default, which takes its own sync: off its entry, so it follows the file's sync: for all tables
-  --yes              add it even when it likely won't fit on disk
+  --yes               add it even when it likely won't fit on disk
   --json              as data: its shape is at the end
 
   A table is its name (orders) or schema.table (billing.invoices). Its primary key is always synced. The rest of the
@@ -1379,7 +1380,10 @@ const ADD_USAGE = `usage: mason add <table>… [--columns <column>,…] [--inclu
   writes sync: off: read again only by mason sync <table>), or on its own entry. --sync writes the table's own:
   off, poll <interval> (poll 5s, poll 5m, poll 1h; 1s to 24h), or replication (the database's change log, through
   the project's slot). A table's own sync: stays when the file's top sync: changes. --sync default takes it off, so the
-  table follows the file's again (refused when that is replication and the table cannot be replicated). On a table
+  table follows the file's again. Where the file's is replication, --sync default is refused as --sync replication is:
+  for a table replication cannot keep and, with Mason running, when one of the database's checks for logical
+  replication fails (wal_level, a user that may replicate, a free slot, a named publication that lacks the table). It
+  is taken as asked for a new big table too, as an explicit --sync "poll 1h" is, never written sync: off. On a table
   already added, --sync alone changes its sync: line and nothing else; its synced data is
   kept and caught up by one poll. Without --sync a new entry follows the file's — but a table of more than
   ${BIG_TABLE_ROWS.toLocaleString("en-US")} rows under a file that polls is written sync: off and said, since each poll scans a table whole on your

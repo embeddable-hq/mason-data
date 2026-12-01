@@ -151,7 +151,7 @@ test("the table list: GET /api/state is lean — per table its name, key, rows, 
   assert.equal(by.get("public.events")!.reason, "no primary key: name the columns that tell its rows apart, mason add events --key tenant_id,id (its unique index events_tenant_id_id_key)");
   assert.equal(state.sourcesReadOnly, null);
   assert.equal(state.pageReadOnly, null);
-  assert.deepEqual(state.source.sync, { default: "off", written: true }, "the file's sync, every entry's unless its own says");
+  assert.deepEqual(state.source.sync, { default: "off", written: true, own: 0 }, "the file's sync, every entry's unless its own says");
 
   const one = await ask(op, "GET", `/api/tables/${encodeURIComponent("public.orders")}/columns`);
   assert.equal(one.status, 200);

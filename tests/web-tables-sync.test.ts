@@ -108,9 +108,9 @@ test("every added table says its sync in its Sync column, in the page's words, a
   const html = renderTables(STATE);
   const text = textOf(html);
   // in its column, under the header Sync, its words alone; in the note (shown where the column gave way) "Sync: …"
-  assert.match(text, /public\.customers Synced .* All columns Off \(all tables\) .* Remove All columns Sync: Off \(all tables\) public\.orders /);
-  assert.match(text, /public\.orders Synced .* All columns Every 5 minutes \(this table only\) .* Remove All columns Sync: Every 5 minutes \(this table only\) public\.events /);
-  assert.match(text, /public\.events Synced .* All columns Live \(replication\) \(this table only\) .* Remove All columns Sync: Live \(replication\) \(this table only\)/);
+  assert.match(text, /public\.customers Synced .* All columns Off , all tables .* Remove All columns Sync: Off , all tables public\.orders /);
+  assert.match(text, /public\.orders Synced .* All columns Every 5 minutes , this table only .* Remove All columns Sync: Every 5 minutes , this table only public\.events /);
+  assert.match(text, /public\.events Synced .* All columns Live \(replication\) , this table only .* Remove All columns Sync: Live \(replication\) , this table only/);
   for (const t of ["public.customers", "public.orders", "public.events"]) {
     const q = t.replace(".", "\\.");
     assert.match(html, new RegExp(`<td class="sync"><button type="button" class="small link syncnow" id="sync-tables-${q}" data-choose-sync="${q}"`), `${t}: its Sync cell`);
@@ -131,8 +131,8 @@ test("read-only: no choice where the project's files are read-only or the page m
     const html = renderTables(s, { syncOpen: "public.customers", syncChoice: choiceOf("public.customers") });
     assert.ok(!html.includes("data-choose-sync"), "no button");
     assert.ok(!html.includes("data-sync-form") && !html.includes("data-save-sync"), "no dialog, even one the model says is open");
-    assert.match(html, /<td class="sync"><span class="syncnow dim" title="[^"]+">Off <span class="sync-from">\(all tables\)<\/span><\/span><\/td>/);
-    assert.match(html, /<span class="fold f-sync"><span class="syncnow dim" title="[^"]+">Sync: Off <span class="sync-from">\(all tables\)<\/span><\/span><\/span>/);
+    assert.match(html, /<td class="sync"><span class="syncnow dim" title="[^"]+">Off<span class="sync-from"><span class="sr">, <\/span>all tables<\/span><\/span><\/td>/);
+    assert.match(html, /<span class="fold f-sync"><span class="syncnow dim" title="[^"]+">Sync: Off<span class="sync-from">, all tables<\/span><\/span><\/span>/);
     assert.ok(textOf(html).includes(note), `the reason, above the list: ${note}`);
     const other = note === pageNote ? "You can't add or remove tables" : "Tables are not added, removed or synced";
     assert.ok(!textOf(html).includes(other), `only its own note: not "${other}"`);
@@ -142,7 +142,7 @@ test("read-only: no choice where the project's files are read-only or the page m
   assert.ok(renderTables(stateOf({ pageReadOnly: true, allow: ["tables"] })).includes('data-choose-sync="public.customers"'));
 });
 
-test("the Sync column says where each table's sync comes from — Every hour (all tables), Off (this table only) — from the state's own sync: of its entry, read-only too (issue 1217)", () => {
+test("the Sync column says where each table's sync comes from — Every hour, all tables; Off, this table only — from the state's own sync: of its entry, read-only too (issue 1217)", () => {
   // the file polls every table hourly; orders is off on its own entry, customers follows the file
   const file = parseSourceText("kind: postgres\nurl: x\nsync: poll 1h\ntables:\n  customers: {}\n  orders:\n    sync: off\n", "shop", "/app/mason/sources/shop.yml");
   assert.ok(!("problems" in file));
@@ -156,21 +156,21 @@ test("the Sync column says where each table's sync comes from — Every hour (al
   const copies = [copied("public.customers", 1200, { by: "poll", sync: { mode: "poll", every: "1h", seconds: 3600 }, syncedAt: at, nextAt: at }),
     copied("public.orders", 40_000_000, { by: "poll", sync: { mode: "off" }, syncedAt: at, nextAt: null })];
   const state = JSON.parse(JSON.stringify(runState(ctx, copies, null, Date.parse(at)))) as { source: { sync: unknown }; tables: Array<{ table: string; entry?: { sync: unknown } }> };
-  assert.deepEqual(state.source.sync, { default: "poll 1h", written: true }, "the sync for all tables");
+  assert.deepEqual(state.source.sync, { default: "poll 1h", written: true, own: 1 }, "the sync for all tables");
   assert.deepEqual(state.tables.filter((t) => t.entry).map((t) => [t.table, t.entry!.sync]), [["public.customers", null], ["public.orders", "off"]], "each entry's own sync:, or null");
   const syncFrom = fn<(t: unknown) => string | null>(tables, "syncFrom");
   assert.deepEqual(state.tables.map((t) => syncFrom(t)), ["all tables", "this table only", null, null], "a table not added says nothing");
   const text = textOf(renderTables(state));
-  assert.match(text, /public\.customers Synced .* All columns Every hour \(all tables\) .* Remove All columns Sync: Every hour \(all tables\) public\.orders /);
-  assert.match(text, /public\.orders Synced .* All columns Off \(this table only\) .* Remove All columns Sync: Off \(this table only\) /);
+  assert.match(text, /public\.customers Synced .* All columns Every hour , all tables .* Remove All columns Sync: Every hour , all tables public\.orders /);
+  assert.match(text, /public\.orders Synced .* All columns Off , this table only .* Remove All columns Sync: Off , this table only /);
   // in the column the origin is a line of its own under the words (app.css), and the same in the note
   const html = renderTables(state);
-  assert.match(html, /<td class="sync"><button [^>]*id="sync-tables-public\.orders"[^>]*>Off <span class="sync-from">\(this table only\)<\/span><\/button><\/td>/);
+  assert.match(html, /<td class="sync"><button [^>]*id="sync-tables-public\.orders"[^>]*>Off<span class="sync-from"><span class="sr">, <\/span>this table only<\/span><\/button><\/td>/);
   const css = fs.readFileSync(path.join(WEB, "app.css"), "utf8");
   assert.match(css, /table\.catalog td\.sync \.syncnow \.sync-from \{ display: block; \}/);
   // read-only: the same words, dim, no button
   const ro = renderTables({ ...state, sourcesReadOnly: "The project's files are read-only here (MASON_PROJECT_READONLY=1).", sourcesReadOnlyKind: "deployed" });
-  assert.match(ro, /<td class="sync"><span class="syncnow dim" title="[^"]+">Every hour <span class="sync-from">\(all tables\)<\/span><\/span><\/td>/);
+  assert.match(ro, /<td class="sync"><span class="syncnow dim" title="[^"]+">Every hour<span class="sync-from"><span class="sr">, <\/span>all tables<\/span><\/span><\/td>/);
   // an older run that says no entry's sync: the words alone
   const older = { ...state, tables: state.tables.map((t) => t.entry ? { ...t, entry: { ...t.entry, sync: undefined } } : t) };
   assert.ok(!renderTables(JSON.parse(JSON.stringify(older))).includes("sync-from"));
@@ -226,30 +226,30 @@ const choiceWith = (name: string, all: string, o: { own?: string; checks?: unkno
 test("the choice: Same as all tables first, current while the table has no sync: of its own; \"Or set this table on its own:\" above the rest, each current only as the table's own (issue 1217)", () => {
   const follows = renderSyncChoice(tableOf("public.customers"), choiceWith("public.customers", "poll 1h"));
   const text = textOf(follows);
-  assert.match(text, /^How Mason keeps customers up to date after its first sync Same as all tables \(now: Every hour\) \(current\) Follows the sync set for all tables at the top of the sources file\. When that changes, this table changes with it\. Or set this table on its own: Off /, text);
+  assert.match(text, /^How Mason keeps customers up to date after its first sync Same as all tables, now Every hour \(current\) Follows the sync set for all tables at the top of the sources file\. When that changes, this table changes with it\. Or set this table on its own: Off /, text);
   assert.match(follows, /<input type="radio" name="sync" value="default" checked>/);
   assert.equal([...follows.matchAll(/ checked/g)].length, 1, "one ticked");
   assert.equal(text.split("(current)").length - 1, 1, "one current");
-  assert.ok(text.includes("Every hour Scans the whole table on your database every hour.") && !text.includes("Every hour (current)"), "the hourly poll the table follows is not its own");
+  assert.ok(text.includes(" Every hour Scans the whole table on your database every hour.") && !text.includes("Every hour (current) Scans"), "the hourly poll the table follows is not its own");
   // Off on its own: Off is the current one, Same as all tables offered beside it
   const pinned = renderSyncChoice(tableOf("public.customers"), choiceWith("public.customers", "poll 1h", { own: "off" }));
   assert.match(pinned, /value="off" checked>/);
-  assert.match(textOf(pinned), /Same as all tables \(now: Every hour\) Follows .* Or set this table on its own: Off \(current\) Synced once\./);
+  assert.match(textOf(pinned), /Same as all tables, now Every hour Follows .* Or set this table on its own: Off \(current\) Synced once\./);
   // its own at an interval the page does not offer: kept as a choice of its own; following one, it is not offered
   assert.ok(textOf(renderSyncChoice(tableOf("public.orders"), choiceWith("public.orders", "poll 1h", { own: "poll 30s" }))).includes("Every 30 seconds (current)"));
   assert.ok(!textOf(renderSyncChoice(tableOf("public.orders"), choiceWith("public.orders", "poll 30s"))).includes("Every 30 seconds Scans"), "the file's 30 s is Same as all tables");
   // the file writes no sync: the one for all tables is Off
-  assert.match(textOf(renderSyncChoice(tableOf("public.customers"), { ...choiceOf("public.customers"), default: { value: "off", from: "default", cost: null } })), /Same as all tables \(now: Off\) \(current\)/);
+  assert.match(textOf(renderSyncChoice(tableOf("public.customers"), { ...choiceOf("public.customers"), default: { value: "off", from: "default", cost: null } })), /Same as all tables, now Off \(current\)/);
   // a big table under a polling file: that poll's cost under it, and asked before saving
   const big = renderSyncChoice(tableOf("public.orders"), choiceWith("public.orders", "poll 1h", { own: "off", big: true, cost: COST, allCost: COST(3600) }));
-  assert.match(big, /Same as all tables \(now: Every hour\)<\/span><\/span><span class="choice-what">[^<]*<\/span><span class="choice-cost">One connection to your database is busy about 1% of the time\.<\/span>/);
+  assert.match(big, /Same as all tables, now Every hour<\/span><\/span><span class="choice-what">[^<]*<\/span><span class="choice-cost">One connection to your database is busy about 1% of the time\.<\/span>/);
 });
 
 test("Same as all tables greyed out when the sync for all tables is Live and this table fails a Live check, with the checks it fails (issue 1217)", () => {
   const failing = [...PASSING.slice(2), FAILING[0]!];
   const html = renderSyncChoice(tableOf("public.customers"), choiceWith("public.customers", "replication", { own: "poll 5m", checks: failing }));
   assert.match(html, /<label class="choice disabled"><input type="radio" name="sync" value="default" disabled>/);
-  assert.ok(textOf(html).includes("Same as all tables (now: Live (replication)) Follows the sync set for all tables at the top of the sources file. When that changes, this table changes with it. " +
+  assert.ok(textOf(html).includes("Same as all tables, now Live (replication) Follows the sync set for all tables at the top of the sources file. When that changes, this table changes with it. " +
     "Not available: the sync for all tables is Live, and customers can't be kept Live (primary key). The checks below say why."), textOf(html));
   assert.match(html, /value="replication" disabled>/, "Live itself greyed out too");
   // every check passing: offered
@@ -468,6 +468,117 @@ test("the app: a choice ticked survives a poll's rewrite of the part — written
   call("cancelSync");
   await call("chooseSync", "public.customers");
   assert.match(popOf(app.view().tables!, "sync-tables-public.customers"), /value="off" checked>/, "opened again: its sync now");
+});
+
+// ------------------------------------------------------------------ the sync for all tables (issue 1218)
+
+/** `GET api/sync-all`'s choices, and what saving a sync for all tables would do (src/cli/source-edit.ts SyncForAll). */
+const ALL_CHOICES = { now: { value: "off", from: "file" }, own: ["public.orders", "public.events"], polls: ["poll 5m", "poll 15m", "poll 1h", "poll 1d"], file: "/app/mason/sources/shop.yml" };
+const scan = (rows: number) => ({ rows, scanSeconds: rows / 1_800_000, everySeconds: 86_400, busyPercent: 0, basis: "assumed", rowsPerSecond: 1_800_000 });
+const ALL_PLAN = (big: string[] = []) => ({ sync: "poll 1h", now: { value: "off", from: "file" }, own: ["public.orders", "public.events"], switchOwn: false, file: "/app/mason/sources/shop.yml",
+  changed: 1 + big.length, already: false,
+  tables: [
+    { table: "public.customers", now: { value: "off", from: "file" }, after: { value: "poll 1h", from: "file" }, rows: 1200, bytes: 8192, big: false, kept: false, cost: null, firstPoll: scan(1200) },
+    { table: "public.audit", now: { value: "off", from: "file" }, after: big.includes("public.audit") ? { value: "poll 1h", from: "file" } : { value: "off", from: "entry" }, rows: 40_000_000, bytes: 9 * 1024 ** 3,
+      big: true, kept: !big.includes("public.audit"), cost: COST(3600), firstPoll: big.includes("public.audit") ? scan(40_000_000) : null },
+  ] });
+const renderSyncAll = (c: unknown, plan: unknown, ui: Record<string, unknown> = {}): string => fn<(c: unknown, p: unknown, u: unknown) => string>(tables, "renderSyncAll")(c, plan, ui);
+
+test("the Sync for all tables line over Added: the sync every table follows, the button that opens its choice, how many tables keep their own; read-only, the words alone (issue 1218)", () => {
+  const html = renderTables(STATE);
+  assert.ok(html.indexOf('<p class="sync-all">') < html.indexOf('<h3 class="list-h">Added'), "over the Added list");
+  assert.match(textOf(html), /^Sync for all tables: Off 2 tables have their own sync, which they keep\. Added \(3\)/);
+  assert.match(html, /<button type="button" id="sync-all" class="small link syncnow" data-choose-sync-all="" title="Choose how Mason keeps every table up to date">Off<\/button>/);
+  for (const s of [stateOf({ sourcesReadOnly: "The project's files are read-only here (MASON_PROJECT_READONLY=1). Run mason add or mason remove in your project, commit the change, and deploy it." }), stateOf({ pageReadOnly: true })]) {
+    const ro = renderTables(s, { syncAll: { open: true, choice: ALL_CHOICES } });
+    assert.match(ro, /<p class="sync-all"><span class="sync-all-label">Sync for all tables:<\/span> <span class="syncnow dim" id="sync-all" title="[^"]+">Off<\/span>/);
+    assert.ok(!ro.includes("data-choose-sync-all") && !ro.includes("data-sync-all-form"), "no button, and no dialog even one the model says is open");
+  }
+  // a page that still edits its tables offers it
+  assert.ok(renderTables(stateOf({ pageReadOnly: true, allow: ["tables"] })).includes("data-choose-sync-all"));
+});
+
+test("the Sync for all tables' choice: Off and the polls, the current one marked; the tables with their own named, switched only when ticked (issue 1218)", () => {
+  const html = renderSyncAll(ALL_CHOICES, null);
+  const text = textOf(html);
+  assert.match(text, /^How Mason keeps every table up to date after its first sync Tables follow this sync unless they have their own\. Live for all tables is not offered here: set Live on each table\. Off \(current\) Synced once\. /);
+  assert.ok(text.includes("Every 15 minutes Scans each table on your database every 15 minutes."));
+  assert.match(html, /<input type="radio" name="sync" value="off" checked>/);
+  assert.match(html, /<input type="checkbox" name="switchOwn" value="1">/, "not ticked");
+  assert.ok(text.includes("Also switch the 2 tables with their own sync orders, events. Left unticked, they keep their own sync."), text);
+  assert.ok(!html.includes('value="replication"'), "no Live here");
+  assert.match(html, /<button type="submit" class="primary small">Review changes<\/button>/);
+  // ticked by the person: kept across a rewrite
+  assert.match(renderSyncAll(ALL_CHOICES, null, { picked: "poll 1h", switchOwn: true }), /value="poll 1h" checked>.*name="switchOwn" value="1" checked>/s);
+  // none with their own: no box
+  assert.ok(!renderSyncAll({ ...ALL_CHOICES, own: [] }, null).includes("switchOwn"));
+});
+
+test("before saving: every table whose sync changes with its size and what its first read costs; each big table a poll would scan with its cost and a box, not ticked; the list bounded (issue 1218)", () => {
+  const html = renderSyncAll(ALL_CHOICES, ALL_PLAN(), { step: "review", picked: "poll 1h" });
+  const text = textOf(html);
+  assert.match(text, /^Set the sync for all tables to Every hour\? Saving changes the sync of 1 table\. Mason reads each of them once right away, which scans the whole table on your database\. /);
+  assert.ok(text.includes("public.customers Off → Every hour. About 1,200 rows, 8.0 KiB. Mason reads it once right away, a scan of the whole table on your database: under a second (a rough guess, since nothing is measured yet)."), text);
+  assert.ok(text.includes("This table has more than 1,000,000 rows Each poll scans the whole table on your database. It keeps the sync it has, on its own, unless you tick it."), text);
+  assert.match(html, /<input type="checkbox" name="big" value="public\.audit">/, "not ticked");
+  assert.ok(text.includes("public.audit now Off About 40,000,000 rows, about 22 seconds a scan (a rough guess, since nothing is measured yet). Every hour: One connection to your database is busy about 1% of the time."), text);
+  assert.match(html, /Save<\/button> <button type="button" class="small" data-back-sync-all="">Back<\/button>/);
+  // ticked: in the list of changes with its first read, its box ticked
+  const ticked = textOf(renderSyncAll(ALL_CHOICES, ALL_PLAN(["public.audit"]), { step: "review", big: ["public.audit"] }));
+  assert.ok(ticked.includes("Saving changes the sync of 2 tables.") && ticked.includes("public.audit Off → Every hour. About 40,000,000 rows, 9.0 GiB."), ticked);
+  // nothing changes: said, and Save still sets it for the tables added later
+  assert.ok(textOf(renderSyncAll(ALL_CHOICES, { ...ALL_PLAN(), tables: [], changed: 0 }, { step: "review" })).includes("No table's sync changes now. Tables you add later follow it."));
+  // bounded: 800 tables listed as the first SYNC_ALL_LISTED, the rest counted
+  const many = { ...ALL_PLAN(), tables: Array.from({ length: 800 }, (_, i) => ({ ...ALL_PLAN().tables[0], table: `public.t${i}` })) };
+  const long = renderSyncAll(ALL_CHOICES, many, { step: "review" });
+  assert.equal([...long.matchAll(/<li>/g)].length, tables.SYNC_ALL_LISTED as number);
+  assert.ok(textOf(long).includes(`And ${800 - (tables.SYNC_ALL_LISTED as number)} more tables.`), textOf(long).slice(-200));
+});
+
+test("the app: Sync for all tables read, reviewed and saved — GET api/sync-all, GET with the sync and the big ticked, POST api/sync-all, then the state; the answer beside its line (issue 1218)", async () => {
+  const { run, app, call } = await appOver();
+  run.answers.set("GET api/sync-all", run.json(ALL_CHOICES));
+  run.answers.set("GET api/sync-all?sync=poll%201h", run.json(ALL_PLAN()));
+  run.answers.set("GET api/sync-all?sync=poll%201h&big=public.audit", run.json(ALL_PLAN(["public.audit"])));
+  run.answers.set("POST api/sync-all", run.json({ ...ALL_PLAN(["public.audit"]) }));
+  assert.equal(await call<Promise<boolean>>("chooseSyncAll"), true);
+  assert.deepEqual(run.asked, ["GET api/sync-all"]);
+  assert.match(popOf(app.view().tables!, "sync-all"), /role="dialog" aria-label="Sync for all tables".*data-sync-all-form=""/s);
+  assert.ok(tablesModel(app).held !== null, "the list held still while it is open");
+  const page = (app as unknown as { pages: Map<string, { input(t: unknown): unknown }> }).pages.get("tables")!;
+  page.input({ name: "sync", value: "poll 1h", form: { dataset: { syncAllForm: "" } } });
+  run.asked.length = 0;
+  assert.equal(await call<Promise<boolean>>("reviewSyncAll"), true);
+  assert.deepEqual(run.asked, ["GET api/sync-all?sync=poll%201h"]);
+  assert.match(textOf(popOf(app.view().tables!, "sync-all")), /^Set the sync for all tables to Every hour\?/);
+  // a big table ticked: what saving does read again
+  run.asked.length = 0;
+  await page.input({ name: "big", value: "public.audit", checked: true, form: { dataset: { syncAllReview: "" } } });
+  assert.deepEqual(run.asked, ["GET api/sync-all?sync=poll%201h&big=public.audit"]);
+  assert.match(popOf(app.view().tables!, "sync-all"), /name="big" value="public\.audit" checked>/);
+  run.asked.length = 0;
+  assert.equal(await call<Promise<boolean>>("saveSyncAll"), true);
+  assert.deepEqual(run.asked, [`POST api/sync-all ${JSON.stringify({ sync: "poll 1h", switchOwn: false, big: ["public.audit"] })}`, "GET api/state"]);
+  assert.equal(textOf(popOf(app.view().tables!, "sync-all")), "Saved the sync for all tables: Every hour. The sync of 2 tables changed. Mason reads each of them once now. Dismiss");
+  assert.equal(tablesModel(app).held, null, "the list follows the state again");
+  call("dismissSyncAll");
+  assert.equal(popOf(app.view().tables!, "sync-all"), "");
+  // Back returns to the choice; Cancel closes it
+  await call("chooseSyncAll");
+  await call("reviewSyncAll");
+  call("backSyncAll");
+  assert.match(popOf(app.view().tables!, "sync-all"), /data-sync-all-form=""/);
+  call("cancelSyncAll");
+  assert.equal(popOf(app.view().tables!, "sync-all"), "");
+});
+
+test("a poll every minute is said as every minute, never every 1 minute (the review of PR 1224)", () => {
+  const syncWords = fn<(v: string) => string>(tables, "syncWords");
+  assert.equal(syncWords("poll 1m"), "Every minute");
+  assert.equal(syncWords("poll 2m"), "Every 2 minutes");
+  const c = { ...choiceOf("public.orders", { sync: "off" }), default: { value: "poll 1m", from: "file", cost: null } };
+  assert.ok(textOf(renderSyncChoice(tableOf("public.orders"), c)).includes("Same as all tables, now Every minute"));
+  assert.ok(textOf(renderSyncAll({ ...ALL_CHOICES, polls: ["poll 1m"] }, null)).includes("Every minute Scans each table on your database every minute."));
 });
 
 // ------------------------------------------------------------------ an added table's columns (issue 884)

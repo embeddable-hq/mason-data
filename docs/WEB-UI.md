@@ -148,15 +148,27 @@ followed close it. The icons are Lucide's (ISC), vendored whole under `src/web/v
   added list has no Columns or Sync column, since a table not added has neither. Its own Columns… is beside its Add
   (below). A table added from that list keeps its row there until the lists are laid out again, and its columns and
   its sync are buttons in the line under it.
+- **Tables**, the **Sync for all tables** line over the Added list (issue 1218): the sync every table follows unless its
+  entry says its own (the sources file's top `sync:`, `/api/state` `source.sync`), the button that opens its dialog, and
+  how many tables have their own sync, which they keep. The dialog reads `GET /api/sync-all` as it opens and offers Off
+  and the poll presets (Live for all tables is not offered here yet), the current one marked, and, when tables have
+  their own sync, a box to switch them too, not ticked. Review changes reads what saving would do
+  (`GET /api/sync-all?sync=…`) and lists, before anything is saved, every table whose sync changes, with its size and
+  what reading it right away costs: a table whose sync changes is read once at once, a scan of the whole table on the
+  database. Each table over 1,000,000 rows that the new poll would scan is listed with that poll's cost and a box, not
+  ticked: it keeps the sync it has, written on its own entry, unless ticked, as `mason add` writes `sync: off` for a big
+  table under a polling file. Ticking one reads what saving does again. Save sends `POST /api/sync-all`, the one writer
+  of the sources file, and what it did is said beside the line. Where the page may not edit the sources file, the line
+  says the sync alone, dim, with no button, its title the reason.
 - **Tables**, an added table's **sync**, in its Sync column (`Off`, `Every 5 minutes`, `Live (replication)`, as the run
   keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way), with where it comes
-  from on a line under it: `(all tables)` when its entry has no `sync:` of its own and it follows the sources file's
-  top `sync:`, `(this table only)` when it has its own (`/api/state` `tables[].entry.sync`, null for none; issue 1217).
+  from on a line under it: `all tables` when its entry has no `sync:` of its own and it follows the sources file's
+  top `sync:`, `this table only` when it has its own (after a comma in the note: `Sync: Off, all tables`) (`/api/state` `tables[].entry.sync`, null for none; issue 1217).
   The words are a button that opens its **Sync choice**, a
   dialog beside it that reads `GET /api/tables/<table>/sync` once, as it opens (never on a timer: it opens a connection
   to the database), and saves with `POST /api/pick` `{ table, picked: true, sync, keep: true }`, as `mason add <table>
   --sync …` does, writing the entry's `sync:` line alone:
-  - **Same as all tables (now: …)**, first: the table follows the sync for all tables (the file's top `sync:`, else
+  - **Same as all tables, now …**, first: the table follows the sync for all tables (the file's top `sync:`, else
     Off). Saving it sends `sync: "default"` (`mason add <table> --sync default`), which takes the entry's own `sync:`
     off. It is the current choice whenever the table has no `sync:` of its own. When the sync for all tables is Live
     and this table fails a Live check, it is shown disabled with the checks it fails, unless it is the current choice
@@ -911,7 +923,7 @@ reads:
   `bytesPerSecond`, `secondsLeft`, `share`), and `retired` when a done copy is in a layout this Mason no longer keeps
   (it serves as it was until it is synced again).
 - `source.sync`: the file's own `sync:` (`default`, and `written`), which every entry follows unless its own says
-  otherwise.
+  otherwise, and `own`, how many entries say their own.
 - `sourcesReadOnly`: why the page offers no Add or Remove, or null. Either the project is deployed read-only, which
   refuses an edit `409`, or the server cannot write the sources file, which fails an edit `500` `failed`.
 - `pageReadOnly`: the page's read-only reason, or null. It does not apply to the operator.
@@ -987,6 +999,25 @@ and `state`, the lean state after the edit. The tables' synced data is dropped a
 | 400 | `usage` | `tables` is not a non-empty list of strings (`send { tables: [name, …] }`); a name that is not a table's name |
 | 404 | `not_found` | a name the file does not have, with the closest one it has |
 | 409 | `refused` | the project's files are read-only; an entry that stays fails against the database; the file's `url:` now names another database |
+
+### The sync for all tables: `GET` and `POST /api/sync-all`
+
+The sources file's top `sync:`, which every table follows unless its entry says its own (issue 1218):
+
+- `GET /api/sync-all`: the choices, `{ now: { value, from }, own, polls, file }`: the sync for all tables now (`from`
+  `file`, else `default`: none written, so off), the tables with a sync of their own, and the polls offered.
+- `GET /api/sync-all?sync=poll%201h&switchOwn=1&big=public.events`: what saving it would do, nothing written. `sync`
+  is Off or a poll in the sources file's grammar (`replication` is refused, `400`: not offered here yet), `switchOwn=1`
+  takes the tables' own `sync:` off too, and each `big` is a table over 1,000,000 rows ticked to take the poll. The
+  answer is `{ sync, now, own, switchOwn, tables, changed, file }`: `tables` lists every table whose sync changes and
+  every big table the poll would scan, each `{ table, now, after, rows, bytes, big, kept, cost, firstPoll }` (`now` and
+  `after` as `{ value, from }`; `kept`: a big table not ticked, which keeps its sync on its own entry; `cost` the
+  poll's `pollLoad` for a big table; `firstPoll` what reading it once right away costs, a whole-table scan, as
+  `pollLoad`'s `rows`, `scanSeconds` and `basis`, or null).
+- `POST /api/sync-all` `{ "sync": "poll 1h", "switchOwn"?: false, "big"?: [] }`: writes the top `sync:` and each entry
+  the plan changes, each line alone, every comment kept, read back before it is written. The answer is the plan with
+  `already` (nothing written) and `state`. Refused as an add is: `400` `usage` for a wrong body, `409` `refused` where
+  the project's files are read-only or another entry fails against the database.
 
 ### Sync tables now: `POST /api/sync`
 
