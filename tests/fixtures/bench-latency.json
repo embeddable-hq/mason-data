@@ -1,0 +1,880 @@
+{
+  "mode": "latency",
+  "version": 1,
+  "date": "2026-12-01",
+  "label": "a cloud development container (a KVM guest)",
+  "disk": "a virtio block device: 1.0 GB/s written and 0.8 GB/s read in 1 MiB blocks, 91 MB/s read in 4 KiB blocks, with O_DIRECT (dd)",
+  "script": "node scripts/bench-replica.ts --latency --pg-data /var/lib/postgresql/bench-latency-1207 --work /tmp/bench/real --label \"a cloud development container (a KVM guest)\" --disk \"a virtio block device: 1.0 GB/s written and 0.8 GB/s read in 1 MiB blocks, 91 MB/s read in 4 KiB blocks, with O_DIRECT (dd)\" --out /tmp/bench/real/bench-latency.json",
+  "machine": {
+    "cpus": 4,
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "memoryGiB": 15.7,
+    "kernel": "6.18.44-fc-v1045",
+    "arch": "x64"
+  },
+  "postgres": {
+    "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "settings": {
+      "effective_cache_size": "6GB",
+      "maintenance_work_mem": "1GB",
+      "max_connections": "300",
+      "max_wal_size": "2GB",
+      "random_page_cost": "1.1",
+      "shared_buffers": "2GB",
+      "synchronous_commit": "on",
+      "wal_level": "logical",
+      "work_mem": "32MB"
+    }
+  },
+  "mason": {
+    "commit": "180a5f5e017b",
+    "engineMemory": "4096MiB",
+    "node": "v26.14.0"
+  },
+  "probeMs": 50,
+  "tables": [
+    {
+      "table": "events",
+      "rows": 0,
+      "sourceBytes": 16384,
+      "madeSeconds": 0
+    },
+    {
+      "table": "t_1m",
+      "rows": 1000000,
+      "sourceBytes": 108781568,
+      "madeSeconds": 3
+    },
+    {
+      "table": "t_10m",
+      "rows": 10000000,
+      "sourceBytes": 1087225856,
+      "madeSeconds": 36
+    },
+    {
+      "table": "t_100m",
+      "rows": 100000000,
+      "sourceBytes": 10871726080,
+      "madeSeconds": 315
+    }
+  ],
+  "lag": [
+    {
+      "name": "rate-0.05",
+      "change": "1 transaction every 20 s",
+      "against": "rate-100",
+      "rate": 0.05,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 0,
+      "streamedAsBig": false,
+      "seconds": 400,
+      "achievedRate": 0.05,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 12.15,
+      "probeRttP99Ms": 21.4,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.99,
+        "waitedSeconds": 40,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 20,
+      "p50Ms": 4925.1,
+      "p95Ms": 5817.8,
+      "p99Ms": 5818.2,
+      "maxMs": 5818.2,
+      "meanMs": 4388.4
+    },
+    {
+      "name": "rate-0.2",
+      "change": "1 transaction every 5 s",
+      "against": "rate-100",
+      "rate": 0.2,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 21,
+      "streamedAsBig": false,
+      "seconds": 300,
+      "achievedRate": 0.2,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 11.81,
+      "probeRttP99Ms": 20.71,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.2,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 60,
+      "p50Ms": 5050.1,
+      "p95Ms": 5077.2,
+      "p99Ms": 8216.6,
+      "maxMs": 8216.6,
+      "meanMs": 4457.4
+    },
+    {
+      "name": "rate-1",
+      "change": "1 transaction a second",
+      "against": "rate-100",
+      "rate": 1,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 83,
+      "streamedAsBig": false,
+      "seconds": 120,
+      "achievedRate": 1,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 11.81,
+      "probeRttP99Ms": 23.55,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.41,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 120,
+      "p50Ms": 1055.9,
+      "p95Ms": 1082.7,
+      "p99Ms": 1093.8,
+      "maxMs": 1113.3,
+      "meanMs": 1044.9
+    },
+    {
+      "name": "rate-10",
+      "change": "10 transactions a second",
+      "against": "rate-100",
+      "rate": 10,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 219,
+      "streamedAsBig": false,
+      "seconds": 120,
+      "achievedRate": 10,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 12.05,
+      "probeRttP99Ms": 22.4,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.21,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 1200,
+      "p50Ms": 389.8,
+      "p95Ms": 671,
+      "p99Ms": 682.9,
+      "maxMs": 688.9,
+      "meanMs": 410
+    },
+    {
+      "name": "rate-100",
+      "change": "100 transactions a second (the baseline)",
+      "against": null,
+      "rate": 100,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 1569,
+      "streamedAsBig": false,
+      "seconds": 120,
+      "achievedRate": 100,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 11.89,
+      "probeRttP99Ms": 24.17,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.5,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 12000,
+      "p50Ms": 351.6,
+      "p95Ms": 599.2,
+      "p99Ms": 629.9,
+      "maxMs": 667.2,
+      "meanMs": 352
+    },
+    {
+      "name": "rate-1000",
+      "change": "1,000 transactions a second",
+      "against": "rate-100",
+      "rate": 1000,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 15069,
+      "streamedAsBig": false,
+      "seconds": 120,
+      "achievedRate": 1000,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 11.93,
+      "probeRttP99Ms": 25.44,
+      "loopDelayP99Ms": 11.1,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.59,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 120001,
+      "p50Ms": 573.8,
+      "p95Ms": 891.8,
+      "p99Ms": 952.6,
+      "maxMs": 1067,
+      "meanMs": 574.8
+    },
+    {
+      "name": "rows-100",
+      "change": "100 rows a transaction",
+      "against": "rate-10",
+      "rate": 10,
+      "rowsPerTx": 100,
+      "table": "events",
+      "tableRows": 150070,
+      "streamedAsBig": false,
+      "seconds": 120,
+      "achievedRate": 10,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 11.64,
+      "probeRttP99Ms": 23.9,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.94,
+        "waitedSeconds": 10,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 1200,
+      "p50Ms": 648.9,
+      "p95Ms": 1019.7,
+      "p99Ms": 1071.6,
+      "maxMs": 1113.8,
+      "meanMs": 655.8
+    },
+    {
+      "name": "rows-1000",
+      "change": "1,000 rows a transaction",
+      "against": "rate-10",
+      "rate": 10,
+      "rowsPerTx": 1000,
+      "table": "events",
+      "tableRows": 285170,
+      "streamedAsBig": false,
+      "seconds": 120,
+      "achievedRate": 10,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 11.53,
+      "probeRttP99Ms": 61.33,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.66,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 1200,
+      "p50Ms": 99407.7,
+      "p95Ms": 172418.8,
+      "p99Ms": 179805,
+      "maxMs": 181901,
+      "meanMs": 99435.4
+    },
+    {
+      "name": "queries",
+      "change": "queries running beside it",
+      "against": "rate-100",
+      "rate": 100,
+      "rowsPerTx": 1,
+      "table": "events",
+      "tableRows": 1636170,
+      "streamedAsBig": true,
+      "seconds": 120,
+      "achievedRate": 100,
+      "lateStarts": 0,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 28.64,
+      "probeRttP99Ms": 68.13,
+      "loopDelayP99Ms": 15.6,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": {
+        "n": 6369,
+        "p50Ms": 82,
+        "p95Ms": 125,
+        "errors": 0
+      },
+      "quiet": {
+        "load1": 0.99,
+        "waitedSeconds": 0,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 12000,
+      "p50Ms": 460.7,
+      "p95Ms": 741.8,
+      "p99Ms": 789.3,
+      "maxMs": 901.1,
+      "meanMs": 460.8
+    },
+    {
+      "name": "big-table",
+      "change": "the streamed table holds 10m rows",
+      "against": "rate-100",
+      "rate": 100,
+      "rowsPerTx": 1,
+      "table": "t_10m",
+      "tableRows": 10000000,
+      "streamedAsBig": true,
+      "seconds": 120,
+      "achievedRate": 100,
+      "lateStarts": 4,
+      "unseen": 0,
+      "partial": 0,
+      "probeRttP50Ms": 12.87,
+      "probeRttP99Ms": 22.43,
+      "loopDelayP99Ms": 11,
+      "writeErrors": 0,
+      "probeErrors": 0,
+      "queries": null,
+      "quiet": {
+        "load1": 0.84,
+        "waitedSeconds": 140,
+        "quiet": true,
+        "others": {
+          "clusters": 0,
+          "busySessions": 0,
+          "testRuns": 0
+        }
+      },
+      "n": 12000,
+      "p50Ms": 2809.2,
+      "p95Ms": 5143.6,
+      "p99Ms": 5343.7,
+      "maxMs": 5456.7,
+      "meanMs": 2808
+    }
+  ],
+  "backlog": {
+    "load": {
+      "rate": 100,
+      "rowsPerTx": 1
+    },
+    "table": "events",
+    "stops": [
+      {
+        "minutes": 1,
+        "steady": {
+          "n": 5500,
+          "p50Ms": 360.1,
+          "p95Ms": 608.5,
+          "p99Ms": 640.4,
+          "maxMs": 679.4,
+          "meanMs": 359.6
+        },
+        "thresholdMs": 1280.8,
+        "transactionsWhileStopped": 6002,
+        "slotWalBytes": 1456192,
+        "answeringMs": 2315,
+        "backlogMs": 8918,
+        "caughtUpMs": 14150,
+        "after": {
+          "n": 5568,
+          "p50Ms": 2860.5,
+          "p95Ms": 5140.1,
+          "p99Ms": 5354.8,
+          "maxMs": 5487.7,
+          "meanMs": 2852.3
+        },
+        "unseen": 0,
+        "quiet": {
+          "load1": 0.18,
+          "waitedSeconds": 0,
+          "quiet": true,
+          "others": {
+            "clusters": 0,
+            "busySessions": 0,
+            "testRuns": 0
+          }
+        }
+      },
+      {
+        "minutes": 10,
+        "steady": {
+          "n": 5500,
+          "p50Ms": 2897.7,
+          "p95Ms": 5147.7,
+          "p99Ms": 5350,
+          "maxMs": 5436.7,
+          "meanMs": 2856
+        },
+        "thresholdMs": 10700,
+        "transactionsWhileStopped": 60002,
+        "slotWalBytes": 16766048,
+        "answeringMs": 1563,
+        "backlogMs": 26862,
+        "caughtUpMs": 26900,
+        "after": {
+          "n": 6068,
+          "p50Ms": 2832.3,
+          "p95Ms": 5109.6,
+          "p99Ms": 5326.5,
+          "maxMs": 5435.4,
+          "meanMs": 2822.9
+        },
+        "unseen": 0,
+        "quiet": {
+          "load1": 0.52,
+          "waitedSeconds": 0,
+          "quiet": true,
+          "others": {
+            "clusters": 0,
+            "busySessions": 0,
+            "testRuns": 0
+          }
+        }
+      },
+      {
+        "minutes": 60,
+        "steady": {
+          "n": 5500,
+          "p50Ms": 2863,
+          "p95Ms": 5112.3,
+          "p99Ms": 5312,
+          "maxMs": 5434,
+          "meanMs": 2828.9
+        },
+        "thresholdMs": 10624,
+        "transactionsWhileStopped": 360002,
+        "slotWalBytes": 148963760,
+        "answeringMs": 1820,
+        "backlogMs": 104152,
+        "caughtUpMs": 104200,
+        "after": {
+          "n": 6030,
+          "p50Ms": 2844.8,
+          "p95Ms": 5105.2,
+          "p99Ms": 5314.3,
+          "maxMs": 5435.4,
+          "meanMs": 2827
+        },
+        "unseen": 0,
+        "quiet": {
+          "load1": 0.23,
+          "waitedSeconds": 0,
+          "quiet": true,
+          "others": {
+            "clusters": 0,
+            "busySessions": 0,
+            "testRuns": 0
+          }
+        }
+      }
+    ]
+  },
+  "firstSync": {
+    "table": "t_100m",
+    "rows": 100000000,
+    "sourceBytes": 10871726080,
+    "syncSeconds": 115.7,
+    "before": {
+      "n": 6000,
+      "p50Ms": 2920,
+      "p95Ms": 5209.1,
+      "p99Ms": 5579.2,
+      "maxMs": 6179.5,
+      "meanMs": 2887.4
+    },
+    "during": {
+      "n": 11574,
+      "p50Ms": 3350.5,
+      "p95Ms": 6182.8,
+      "p99Ms": 6701.2,
+      "maxMs": 7033.6,
+      "meanMs": 3445.4
+    },
+    "after": {
+      "n": 5501,
+      "p50Ms": 2799.3,
+      "p95Ms": 5108.9,
+      "p99Ms": 5329,
+      "maxMs": 5429.2,
+      "meanMs": 2799.9
+    },
+    "unseen": 0,
+    "quiet": {
+      "load1": 0.67,
+      "waitedSeconds": 0,
+      "quiet": true,
+      "others": {
+        "clusters": 0,
+        "busySessions": 0,
+        "testRuns": 0
+      }
+    }
+  },
+  "poll": {
+    "intervalSeconds": 5,
+    "writeRate": 1,
+    "sizes": [
+      {
+        "rows": 1000000,
+        "table": "t_1m",
+        "sourceBytes": 108781568,
+        "masonBytes": 8430712,
+        "firstSyncSeconds": 6.2,
+        "intervalSeconds": 5,
+        "polls": [
+          {
+            "startedAt": "2026-12-01T11:29:11.883Z",
+            "spanMs": 386.2,
+            "statementsMs": 321.1,
+            "scanMs": 255.4,
+            "masonMs": 319
+          },
+          {
+            "startedAt": "2026-12-01T11:29:17.289Z",
+            "spanMs": 480.6,
+            "statementsMs": 411.8,
+            "scanMs": 321.6,
+            "masonMs": 410
+          },
+          {
+            "startedAt": "2026-12-01T11:29:22.790Z",
+            "spanMs": 403.2,
+            "statementsMs": 330.7,
+            "scanMs": 270.2,
+            "masonMs": 325
+          },
+          {
+            "startedAt": "2026-12-01T11:29:28.205Z",
+            "spanMs": 374.9,
+            "statementsMs": 322.1,
+            "scanMs": 258.4,
+            "masonMs": 312
+          },
+          {
+            "startedAt": "2026-12-01T11:29:33.595Z",
+            "spanMs": 403.9,
+            "statementsMs": 351,
+            "scanMs": 282.8,
+            "masonMs": 341
+          },
+          {
+            "startedAt": "2026-12-01T11:29:39.014Z",
+            "spanMs": 433.2,
+            "statementsMs": 372.6,
+            "scanMs": 301.8,
+            "masonMs": 364
+          },
+          {
+            "startedAt": "2026-12-01T11:29:44.467Z",
+            "spanMs": 382.9,
+            "statementsMs": 338,
+            "scanMs": 259.7,
+            "masonMs": 320
+          }
+        ],
+        "betweenMs": {
+          "median": 5414.3,
+          "min": 5390,
+          "max": 5501
+        },
+        "scanMs": {
+          "median": 270.2
+        },
+        "statementsMs": {
+          "median": 338
+        },
+        "masonMs": {
+          "median": 325
+        },
+        "lag": {
+          "n": 33,
+          "p50Ms": 3011.3,
+          "p95Ms": 5398.1,
+          "p99Ms": 5660.5,
+          "maxMs": 5660.5,
+          "meanMs": 2958.9
+        },
+        "unseen": 0,
+        "quiet": {
+          "load1": 0.88,
+          "waitedSeconds": 60,
+          "quiet": true,
+          "others": {
+            "clusters": 0,
+            "busySessions": 0,
+            "testRuns": 0
+          }
+        }
+      },
+      {
+        "rows": 10000000,
+        "table": "t_10m",
+        "sourceBytes": 1088806912,
+        "masonBytes": 78516180,
+        "firstSyncSeconds": 15.1,
+        "intervalSeconds": 5,
+        "polls": [
+          {
+            "startedAt": "2026-12-01T11:30:52.006Z",
+            "spanMs": 3435.3,
+            "statementsMs": 3390.6,
+            "scanMs": 3006,
+            "masonMs": 3357
+          },
+          {
+            "startedAt": "2026-12-01T11:31:09.182Z",
+            "spanMs": 3332.3,
+            "statementsMs": 3277.5,
+            "scanMs": 2851.4,
+            "masonMs": 3260
+          },
+          {
+            "startedAt": "2026-12-01T11:31:25.871Z",
+            "spanMs": 3515,
+            "statementsMs": 3464.4,
+            "scanMs": 3108.1,
+            "masonMs": 3434
+          },
+          {
+            "startedAt": "2026-12-01T11:31:43.463Z",
+            "spanMs": 3379.3,
+            "statementsMs": 3343.1,
+            "scanMs": 2926,
+            "masonMs": 3303
+          },
+          {
+            "startedAt": "2026-12-01T11:32:00.434Z",
+            "spanMs": 3354.1,
+            "statementsMs": 3310,
+            "scanMs": 2897.9,
+            "masonMs": 3277
+          },
+          {
+            "startedAt": "2026-12-01T11:32:17.243Z",
+            "spanMs": 3051.2,
+            "statementsMs": 3007,
+            "scanMs": 2624.4,
+            "masonMs": 2985
+          },
+          {
+            "startedAt": "2026-12-01T11:32:32.545Z",
+            "spanMs": 3177.9,
+            "statementsMs": 3133.7,
+            "scanMs": 2747.7,
+            "masonMs": 3104
+          }
+        ],
+        "betweenMs": {
+          "median": 16808.8,
+          "min": 15301,
+          "max": 17593
+        },
+        "scanMs": {
+          "median": 2897.9
+        },
+        "statementsMs": {
+          "median": 3310
+        },
+        "masonMs": {
+          "median": 3277
+        },
+        "lag": {
+          "n": 104,
+          "p50Ms": 11290.4,
+          "p95Ms": 19291.1,
+          "p99Ms": 20240.4,
+          "maxMs": 20291.7,
+          "meanMs": 11621.3
+        },
+        "unseen": 0,
+        "quiet": {
+          "load1": 0.97,
+          "waitedSeconds": 30,
+          "quiet": true,
+          "others": {
+            "clusters": 0,
+            "busySessions": 0,
+            "testRuns": 0
+          }
+        }
+      },
+      {
+        "rows": 100000000,
+        "table": "t_100m",
+        "sourceBytes": 10871848960,
+        "masonBytes": 781472741,
+        "firstSyncSeconds": 89.6,
+        "intervalSeconds": 5,
+        "polls": [
+          {
+            "startedAt": "2026-12-01T11:37:04.898Z",
+            "spanMs": 32324.5,
+            "statementsMs": 32497,
+            "scanMs": 24598.2,
+            "masonMs": 32249
+          },
+          {
+            "startedAt": "2026-12-01T11:39:46.613Z",
+            "spanMs": 32067.2,
+            "statementsMs": 32197.8,
+            "scanMs": 25861.3,
+            "masonMs": 31985
+          },
+          {
+            "startedAt": "2026-12-01T11:42:27.027Z",
+            "spanMs": 31488.8,
+            "statementsMs": 31633.1,
+            "scanMs": 24020.7,
+            "masonMs": 31418
+          },
+          {
+            "startedAt": "2026-12-01T11:45:04.526Z",
+            "spanMs": 30613.8,
+            "statementsMs": 30768.2,
+            "scanMs": 24282.6,
+            "masonMs": 30530
+          },
+          {
+            "startedAt": "2026-12-01T11:47:37.668Z",
+            "spanMs": 33727.6,
+            "statementsMs": 33879.1,
+            "scanMs": 26107.2,
+            "masonMs": 33624
+          },
+          {
+            "startedAt": "2026-12-01T11:50:26.302Z",
+            "spanMs": 37645.5,
+            "statementsMs": 37850.7,
+            "scanMs": 30093.3,
+            "masonMs": 37551
+          },
+          {
+            "startedAt": "2026-12-01T11:53:34.512Z",
+            "spanMs": 34993.3,
+            "statementsMs": 35192.8,
+            "scanMs": 26755.9,
+            "masonMs": 34905
+          }
+        ],
+        "betweenMs": {
+          "median": 160413.4,
+          "min": 153142,
+          "max": 188210
+        },
+        "scanMs": {
+          "median": 25861.3
+        },
+        "statementsMs": {
+          "median": 32497
+        },
+        "masonMs": {
+          "median": 32249
+        },
+        "lag": {
+          "n": 1049,
+          "p50Ms": 110827.6,
+          "p95Ms": 190382.9,
+          "p99Ms": 212963.4,
+          "maxMs": 222962.9,
+          "meanMs": 113124.5
+        },
+        "unseen": 0,
+        "quiet": {
+          "load1": 0.89,
+          "waitedSeconds": 90,
+          "quiet": true,
+          "others": {
+            "clusters": 0,
+            "busySessions": 0,
+            "testRuns": 0
+          }
+        }
+      }
+    ],
+    "skipped": []
+  },
+  "skipped": []
+}

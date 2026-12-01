@@ -1,11 +1,13 @@
 # Mason against a Postgres read replica: the benchmark
 
-`scripts/bench-replica.ts` answers "why not just use a Postgres read replica?" with numbers. It has two modes:
+`scripts/bench-replica.ts` answers "why not just use a Postgres read replica?" with numbers. It has three modes:
 
 - **The cold mode** (`--cold`) is the published run. It answers the question a reader asks first: how long does one
   query take on each, the first time, with one client and with ten?
 - **The warm mode** (no `--cold`) measures a mix of six queries for a fixed time, after a warm-up, as the tables grow
   and as more readers ask at once.
+- **The latency mode** (`--latency`) measures something else: how far behind Postgres the synced data is, under a
+  write load, after a stop, beside a first sync, and for a polled table.
 
 The published result is `tests/fixtures/bench-replica.json`. [MEASUREMENTS.md](MEASUREMENTS.md) ("When is Mason
 faster?") and the README's "Speed" table are rendered from it. docs/DESIGN.md "Mason against a Postgres read replica"
@@ -158,6 +160,78 @@ the fixture and the sentences from the renderer, so the wording is changed in th
 files. The README's "Speed" has one table: each query × size × clients, Postgres's time, Mason's time and **Mason is**
 (`15× faster`, `79× slower`), with the note that a lookup through an index is faster on Postgres when the run shows
 it, and the disk the run read. docs/MEASUREMENTS.md has the same table, every run, the data and the first sync, and "How it was measured".
+
+## The latency mode
+
+`node scripts/bench-replica.ts --latency` answers a different question: how far behind Postgres is the synced data?
+Its result is `tests/fixtures/bench-latency.json`, and docs/MEASUREMENTS.md "How far behind Postgres" and the summary
+under the README's "Speed" are rendered from it.
+
+### What it measures
+
+Four parts (`--parts`). Each run changes one thing from the run it names, over the same data.
+
+- **lag**: a steady write load into a table under `sync: replication`. For each transaction, the time from its COMMIT
+  returning on Postgres until a query through Mason's Postgres API sees all its rows: p50, p95, p99 and the most. The
+  runs (`LAG_RUNS` in `scripts/bench-replica-latency.ts`) change the rate (one transaction every 5 s up to 1,000 a
+  second), the rows a transaction (1, 100, 1,000), queries running beside it, and the streamed table's size.
+- **backlog**: the baseline load goes on while Mason is stopped for each of `--stops` minutes. From the restart, it
+  measures when Mason answers, when every transaction made while it was down can be queried, and when the lag is back
+  under twice the steady p99 (at least 1 s).
+- **first-sync**: the baseline load goes on while `mason add <table> --sync replication` syncs the largest table of
+  `--sizes` for the first time. It measures the lag before, during and after that first sync.
+- **poll**: a table of each of `--sizes` rows under `sync: poll <--poll-interval>`, with one row written a second. It
+  measures the time between polls on Postgres, each poll's statements' time on Postgres (from its log), Mason's own time
+  for each poll (its `polled` events), and the lag.
+
+### What it does
+
+- **Its own Postgres.** It makes a throwaway cluster from `--pg-bin` in `--pg-data`, with `wal_level=logical` and a
+  read replica's settings for `--memory` (`replicaSettings`). Every statement of Mason's role is logged with its
+  duration, which is how a poll's time on Postgres is read. The tables are synthetic (`tableSql`). Mason's role owns
+  them, so Mason makes its own publication. The writer is the database's superuser.
+- **Mason as it runs on a server.** Each part runs `mason serve` from this checkout, in a project folder of its own, on
+  loopback. Its engine gets half of `--memory`. The run waits for `mason wait` and runs one query before it times
+  anything, since the listener's catalog starts at its first session.
+- **One clock.** One process writes and probes. Writes are scheduled at a fixed rate on several connections, so a slow
+  commit does not slow the rate, and a late start is recorded. The probe asks Mason for the transactions it has not
+  seen yet, at most every `--probe-ms` (50), so its own load on Mason stays light. A transaction seen in part first is
+  counted. A lag run's writer goes on 5 s past the window measured, so the window's last commits are applied as a
+  steady load's are.
+- **A quiet machine.** Before each run it waits, at most `--quiet-wait` minutes, until the load average is under
+  `--quiet-load` and no other test run or other Postgres's statement is running. What it found is recorded either way.
+- **The disk.** A table whose estimate would leave less than `--reserve-gb` free is skipped, and the result says so.
+- **At the end**, and on Ctrl-C, every Mason is stopped, its slot and publication are dropped, and the cluster and the
+  project folders are removed. Mason's logs are kept in `<--out>.logs/`, without their line a statement, and every
+  commit's times in `<--out>.raw/`.
+
+### What it needs
+
+- **PostgreSQL 18's programs** (`--pg-bin`, by default `/usr/lib/postgresql/18/bin`). Run as root, the cluster runs as
+  the `postgres` user, so `--pg-data` must be a folder it can reach, such as `/var/lib/postgresql/bench-latency`.
+- **About 20 GB of free disk** for the default sizes. In the published run, 100 M rows took 10 GiB on Postgres and
+  0.7 GiB of Mason's, with Postgres's WAL beside them.
+- **Time.** About two and a half hours with the default `--stops 1,10,60`.
+
+### Running it
+
+```bash
+npm ci
+node scripts/bench-replica.ts --latency --help                     # every option
+node scripts/bench-replica.ts --latency --pg-data /var/lib/postgresql/bench-latency --sizes 100k,1M --big-rows 100k --seconds 30 --stops 0.5 --out /tmp/latency-smoke.json   # a smoke, about 15 minutes
+node scripts/bench-replica.ts --latency --pg-data /var/lib/postgresql/bench-latency --label "m7g.xlarge, 4 vCPU, 16 GiB RAM" --disk "EBS gp3, 125 MB/s, 3000 IOPS" --out /tmp/bench-latency.json
+```
+
+### Publishing it
+
+```bash
+cp /tmp/bench-latency.json tests/fixtures/bench-latency.json
+UPDATE_FIXTURE=1 node --test --test-timeout=60000 --test-force-exit tests/bench-latency.test.ts
+git diff docs/MEASUREMENTS.md README.md                         # read it
+```
+
+The numbers come from the fixture and the sentences from `renderLatency` in `tests/bench-latency.test.ts`. What the
+numbers mean is written by hand under the section's generated part, so read it again against the new numbers.
 
 ## The warm mode
 

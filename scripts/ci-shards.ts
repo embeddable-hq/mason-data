@@ -349,6 +349,8 @@ export const DOCS_TESTS: ReadonlyArray<{ file: string; pattern?: string }> = [
   { file: "tests/duck-gaps.test.ts" },
   // the README's and docs/MEASUREMENTS.md's numbers are what the bench fixture renders
   { file: "tests/bench-replica.test.ts" },
+  // the README's and docs/MEASUREMENTS.md's latency numbers are what the latency fixture renders
+  { file: "tests/bench-latency.test.ts" },
   // docs/POSTGRES-API.md
   { file: "tests/postgres-api/docs.test.ts" },
   // the README's install and doctor lines
