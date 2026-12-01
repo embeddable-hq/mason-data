@@ -31,13 +31,13 @@ export const created = (more: Record<string, unknown> = {}): Reply => ({ status:
 export const ok = (body: unknown, headers?: Record<string, string>): Reply => ({ status: 200, body, ...(headers ? { headers } : {}) });
 
 /** The lines mason replica begins (tests/hosted-fake.ts's rule, in its words); a list's row is begun by a replica's name. */
-export const OWN_STEP = /^ {2}(mason login|mason doctor|mason replica (create|list|status)( \S+)*|mason (deploy|token create) --replica acme\/shop)(\s|$)/;
+export const OWN_STEP = /^ {2}(mason login|mason doctor|mason replica (create|list|status)( \S+)*|mason (deploy|token create) --replica acme\/shop|MASON_CLOUD_URL=<address> mason login)(\s|$)/;
 export const LINES: Lines = {
   heads: ["Created ", "Creating ", "acme/shop on ", "No replicas yet in ", "Mason's checks of the database ", "✘ mason replica: ", "✗ mason replica: ",
     "  ok ", "  !  ", "  !! ", "  ?  ", "  The creation's answer was lost ", "  checking: ", "  creating: ", "Tip: The service does not keep ", "Tip: acme has more ",
     "Tip: Its allowlist, ", "DATABASE_URL, the database's URL ", "using MASON_REPLICA=",
-    ...["state", "region", "size", "host", "created", "allowlist", "page", "pending", "why", "fix"].map((l) => `  ${l} `)],
-  steps: ["  mason login", "  mason doctor", "  mason replica ", "  mason deploy ", "  mason token "], ownStep: OWN_STEP,
+    ...["state", "region", "size", "host", "created", "allowlist", "page", "served at", "pending", "why", "fix"].map((l) => `  ${l} `)],
+  steps: ["  mason login", "  mason doctor", "  mason replica ", "  mason deploy ", "  mason token ", "  MASON_CLOUD_URL=<address> mason login"], ownStep: OWN_STEP,
   row: (line) => /^\d+ replicas? in /.test(line) || /^ {2}(acme|beta)\/[a-z]+ /.test(line),
 };
 

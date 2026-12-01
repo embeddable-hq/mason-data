@@ -611,8 +611,18 @@ export function serviceNext(status: number): NextStep[] {
  */
 export function serviceFailure(a: Answer, secrets: readonly string[], next: (status: number) => NextStep[] = serviceNext): Failure | null {
   if (a.status < 400 || !obj(a.json)) return null;
-  return failureShape(a.json.error, secrets, { code: codeOfStatus(a.status), said: (code) => `the service said ${code}, HTTP ${a.status}`, next: next(a.status) });
+  return failureShape(a.json.error, secrets, { code: codeOfStatus(a.status), said: (code) => `the service said ${code}, HTTP ${a.status}`,
+    next: a.status === MISDIRECTED ? [MISDIRECTED_STEP] : next(a.status) });
 }
+
+/** HTTP 421 Misdirected Request: the address asked does not serve what was asked for. Its words name the one that does. */
+export const MISDIRECTED = 421;
+/**
+ * WHAT TO RUN AFTER A 421, whatever the command: the CLI's own step. The address is a placeholder, never the service's
+ * value: the service's words say it, and a person sets it. The CLI never follows it by itself, so the login is never
+ * sent there unless the person points the CLI at it.
+ */
+export const MISDIRECTED_STEP: NextStep = ["MASON_CLOUD_URL=<address> mason login", "set MASON_CLOUD_URL to the address it names, and log in there"];
 
 /**
  * A FAILURE'S WORDS AS THE SERVICE SENDS THEM, `{ code, message, why?, fix? }`: message, why and fix each one line
@@ -665,6 +675,23 @@ export function pageUrl(service: Service, v: unknown, secrets: readonly string[]
   if (u.username || u.password) return null;
   const href = shown(u.href, 2048);
   return href === null ? null : { href };
+}
+
+/**
+ * AN ADDRESS THE SERVICE SAYS SERVES A REPLICA (`Replica.service`, docs/HOSTED-API.md): an origin alone, held as the
+ * base URL is (`serviceOf`) — https, or plain http only to this machine (`urlProblem`), with no user, password, path,
+ * query or fragment — and read as the URL parser prints it (`https://host[:port]`, a host in its `xn--` form, a default
+ * port dropped), so it is compared with `Service.base` as both are printed. What is printed is what is tested, as for a
+ * page (`pageUrl`): an origin that carries a secret, or that the held secrets' mask would change, is no address. Null
+ * when it is not one, which refuses the answer whole. The CLI never sends a request to it: it is said, never followed.
+ */
+export function serviceAddress(v: unknown, secrets: readonly string[]): string | null {
+  if (!str(v, 2048)) return null;
+  let u: URL;
+  try { u = new URL(v); } catch { return null; }
+  if (u.username || u.password || urlProblem(u) !== null || u.pathname !== "/" || u.search || u.hash) return null;
+  const origin = u.origin;
+  return carriesSecret(origin, secrets) || maskSecrets(origin, secrets) !== origin || serviceText(origin, 300) !== origin ? null : origin;
 }
 
 /**

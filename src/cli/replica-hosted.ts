@@ -49,6 +49,8 @@
  *   createdAt, nextAttemptAt                rows, --json                              `isServiceTime`
  *   allowlist                               a row, --json                             each `CIDR`, at most `MAX_ALLOWLIST`
  *   page                                    a row, --json                             on the service's own origin (`pageUrl`)
+ *   service                                 a row, a list's line, --json, deploy's    an origin alone, https or http to this
+ *                                             refusal                                   machine (`serviceAddress`)
  *   a check's name, detail, fix; missing;   stderr's lines, --json                    one line each, bounded, masked (`serviceText`)
  *     a pending change's failure
  *   a check's source                        stderr's lines, --json                    the source sent
@@ -70,7 +72,7 @@ import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { endText, errorJson, exitOf, failed, failureText, jsonText, parseCommand, reportText, serviceStyle, strict, type CommandSpec, type Failure, type NextStep } from "./command.ts";
 import { parseArgs } from "node:util";
-import { call, canonicalSecret, carriesNoSecret, isFailure, isServiceTime, pageUrl, serviceFailure, serviceOf, serviceText, unexpected, type Answer, type Service } from "./hosted.ts";
+import { call, canonicalSecret, carriesNoSecret, isFailure, isServiceTime, pageUrl, serviceAddress, serviceFailure, serviceOf, serviceText, unexpected, type Answer, type Service } from "./hosted.ts";
 import { loginOrgs, orgOf, REPLICA_ENV, REPLICA_PART, replicaOf, replicaText, tokenFor, type Replica } from "./replica.ts";
 import { holdOutput, readingsCarry, readingsOf, type Written } from "./output-gate.ts";
 import { theProject } from "./project.ts";
@@ -115,6 +117,9 @@ export interface HostedReplica {
   org: string; name: string; region: string; sizeGb: number; hostId: string; state: ReplicaState; createdAt: string; allowlist: string[];
   /** its page in the service's web app, where its allowlist is set: on the service's own origin; null when none is named */
   page: string | null;
+  /** the address that serves its deploys, users, project and page, as the URL parser prints the origin; null when the
+   *  service says none, which means the address asked serves it. Said, never followed (docs/HOSTED-API.md `Replica`) */
+  service: string | null;
   pending: Array<{ change: "create" | "allowlist" | "upgrade"; state: "pending" | "failed"; attempts: number; failure: string | null; nextAttemptAt: string | null }>;
   /** the Mason it runs, the newest the service offers, and a newer one installed that starts with the first deploy pinned
    *  to its release line; null when the service says none (an older service) */
@@ -182,7 +187,8 @@ export const REPLICA: CommandSpec = {
 
   list says the replicas of <org>, or of every organisation of this login when none is named (a CI token names
   one); status says one replica: its state (checking, creating, ready, failed, deleting, deleted), its region and
-  size, its host, its allowlist (the addresses that may query it), the Mason version it runs (and the newest the
+  size, its host, its allowlist (the addresses that may query it), the address that serves it (served at) when
+  that is not the one MASON_CLOUD_URL names, the Mason version it runs (and the newest the
   service offers, and a newer one installed, when the service says them), what of its region's work is not
   done, and, while it is deleted, its deletion as delete says it.
 
@@ -219,7 +225,8 @@ export const REPLICA: CommandSpec = {
   the service sends, it never makes the exit 0, 2 or 124.
 
   The --json answer, once it ends: { replica (create, status, delete, upgrade: { org, name, region, sizeGb,
-    hostId, state, createdAt, allowlist, page (its page, null when the service names none), pending: [{ change
+    hostId, state, createdAt, allowlist, page (its page, null when the service names none), service (the
+    address that serves it, null when it is the one asked), pending: [{ change
     (create, allowlist, upgrade), state (pending, failed), attempts, failure, nextAttemptAt }], mason ({
     version (the Mason it runs), latest (the newest the service offers), next (a newer one installed, which
     starts with the first deploy pinned to its line; null for none) }, null when the service says none) }),
@@ -296,6 +303,11 @@ export function heldReplica(v: unknown, asked: { org: string; name?: string }, s
     if (held === null || !("href" in held)) return null;
     page = held.href;
   }
+  let served: string | null = null;
+  if (!absent(v.service)) {
+    served = serviceAddress(v.service, secrets);
+    if (served === null) return null;
+  }
   const pending: HostedReplica["pending"] = [];
   for (const p of v.pending) {
     if (!obj(p) || (p.change !== "create" && p.change !== "allowlist" && p.change !== "upgrade") || (p.state !== "pending" && p.state !== "failed") || !whole(p.attempts, 0, 1_000_000)) return null;
@@ -307,7 +319,7 @@ export function heldReplica(v: unknown, asked: { org: string; name?: string }, s
   const mason = heldMason(v.mason);
   if (mason === null) return null;
   return { org: v.org, name: v.name, region: v.region, sizeGb: v.sizeGb as number, hostId: v.hostId, state: v.state as ReplicaState,
-    createdAt: v.createdAt as string, allowlist: [...v.allowlist as string[]], page, pending, mason: mason ?? null };
+    createdAt: v.createdAt as string, allowlist: [...v.allowlist as string[]], page, service: served, pending, mason: mason ?? null };
 }
 
 /** A version of `MASON_VERSION`'s grammar, read; null for any other value. */
@@ -536,6 +548,7 @@ function rows(r: HostedReplica): Array<[string, string]> {
     ["state", STATE_WORDS[r.state]], ["region", r.region], ["size", `${r.sizeGb} GB of synced data`], ["host", r.hostId], ["created", r.createdAt],
     ["allowlist", r.allowlist.length ? r.allowlist.join(", ") : "none: no address may query it yet"],
     ...(r.page !== null ? [["page", r.page] as [string, string]] : []),
+    ...(r.service !== null ? [["served at", r.service] as [string, string]] : []),
     ...(r.mason !== null ? [["mason", masonWords(r.mason)] as [string, string]] : []),
     ...r.pending.map((p): [string, string] => ["pending", `${CHANGE_WORDS[p.change]} ${p.state === "failed" ? "failed" : "is under way"}` +
       ` (${p.attempts} attempt${p.attempts === 1 ? "" : "s"}${p.nextAttemptAt ? `, the next at ${p.nextAttemptAt}` : ""})${p.failure ? `: ${p.failure}` : ""}`]),
@@ -792,7 +805,7 @@ async function list(org: string | null, json: boolean): Promise<number> {
   const head = replicas.length ? `${replicas.length} replica${replicas.length === 1 ? "" : "s"} in ${where}, on ${service.base}`
     : slugs.length ? `No replicas yet in ${where}, on ${service.base}` : `This login is a member of no organisation on ${service.base}`;
   const w = Math.max(0, ...replicas.map((r) => `${r.org}/${r.name}`.length)), sw = Math.max(0, ...replicas.map((r) => r.state.length));
-  const lines = replicas.map((r) => `  ${`${r.org}/${r.name}`.padEnd(w)}   ${r.state.padEnd(sw)}   ${r.region}, ${r.sizeGb} GB, host ${r.hostId}`);
+  const lines = replicas.map((r) => `  ${`${r.org}/${r.name}`.padEnd(w)}   ${r.state.padEnd(sw)}   ${r.region}, ${r.sizeGb} GB, host ${r.hostId}${r.service !== null ? `, served at ${r.service}` : ""}`);
   const tips = more.map((o) => `${o} has more replicas than the service lists at once: mason replica status <org>/<name> says any one of them`);
   out(strict(`${st.bold(head)}${lines.length ? `\n${lines.join("\n")}` : ""}${endText({ tips, next }, st) ? `\n${endText({ tips, next }, st)}` : ""}`, st));
   return 0;
@@ -877,8 +890,9 @@ export function printedCorpus(c: CreateRun, tail = 256): string[] {
   const w = createWords(c), service: Service = { base: c.base }, P = "#";
   const failure = (f: Failure): string => failureText("replica", f, PLAIN);
   const asJson = (v: Record<string, unknown>, next: readonly NextStep[]): string => jsonText(REPLICA, v, next);
+  // a sample with no page says no address either (`service` null); one with a page names one, so its row is printed too
   const sample = (state: ReplicaState, pending: HostedReplica["pending"] = [], page: string | null = P): HostedReplica =>
-    ({ org: c.r.org, name: c.r.name, region: c.region, sizeGb: c.sizeGb, hostId: P, state, createdAt: P, allowlist: [], page, pending, mason: null });
+    ({ org: c.r.org, name: c.r.name, region: c.region, sizeGb: c.sizeGb, hostId: P, state, createdAt: P, allowlist: [], page, service: page === null ? null : P, pending, mason: null });
   const pendings: Array<HostedReplica["pending"]> = [[], ...(["create", "allowlist", "upgrade"] as const).flatMap((change) => (["pending", "failed"] as const).flatMap((st) =>
     [0, 1, 2].map((attempts) => [{ change, state: st, attempts, failure: P, nextAttemptAt: P }])))];
   const checks: SourceChecks[] = OUTCOMES.map((outcome) => ({ source: c.source, outcome, checks: CHECK_STATUSES.map((status) => ({ name: P, status, detail: P, fix: P })), missing: [P] }));

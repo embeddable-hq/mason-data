@@ -32,8 +32,9 @@ interface Script {
   post?: Reply | ((n: number) => Reply);
   /** the n-th GET's answer (0-based) */
   get?: (n: number) => Reply;
-  /** the answer to GET /v1/replicas/acme/shop, the replica's Mason asked before the POST (none: 404, as before there was one) */
-  replica?: Reply;
+  /** the answer to GET /v1/replicas/acme/shop, the replica's Mason asked before the POST (none: 404, as before there was one);
+   *  a function is given the fake's own address */
+  replica?: Reply | ((base: string) => Reply);
 }
 /** The replica's own path: its Mason is asked there before a deploy is sent (docs/HOSTED-API.md). */
 const REPLICA_PATH = "/v1/replicas/acme/shop";
@@ -59,7 +60,7 @@ async function fakeService(script: Script): Promise<{ url: string; requests: Req
       requests.push({ method: req.method ?? "", path: p, search: u.search, headers: req.headers, body: Buffer.concat(chunks).toString("utf8"), at: Date.now(), conn: connOf.get(req.socket) ?? 0 });
       const reply: Reply = req.method === "POST" && p === "/v1/replicas/acme/shop/deploys" ? (typeof script.post === "function" ? script.post(posts++) : script.post ?? queued)
         : req.method === "GET" && [ID, ID2].some((id) => p === `/v1/replicas/acme/shop/deploys/${id}`) ? (script.get ?? (() => at("running")))(gets++)
-        : req.method === "GET" && p === REPLICA_PATH && script.replica !== undefined ? script.replica
+        : req.method === "GET" && p === REPLICA_PATH && script.replica !== undefined ? (typeof script.replica === "function" ? script.replica(`http://${req.headers.host}`) : script.replica)
         : { status: 404, body: { error: { code: "not_found", message: "no such endpoint" }, next: [] } };
       if (reply === "drop") { req.socket.destroy(); return; }
       const sent = reply.raw ?? reply.json ?? (reply.body === undefined ? "" : JSON.stringify(reply.body));
@@ -143,7 +144,7 @@ const HEADS: readonly string[] = [
 ];
 /** The steps under Next:, the CLI's own, as the start of their line. */
 const STEP_HEADS: readonly string[] = ["  mason deploy --replica acme/shop", "  mason replica status acme/shop", "  mason replica upgrade acme/shop", "  mason replica list acme", "  mason deploy --replica <org>/<name>", "  mason deploy --help", "  mason login", "  mason init",
-  "  unset MASON_CLOUD_URL", "  chmod 600 ", "  chmod 700 "];
+  "  unset MASON_CLOUD_URL", "  MASON_CLOUD_URL=<address> mason login", "  chmod 600 ", "  chmod 700 "];
 /** A dry run's row begins with a file's path, as this test's projects name them (this machine's own words, never the
  *  service's): on a narrow terminal the path itself is broken, so its row may begin with a part of it. */
 const DRY_PATHS = ["generated_tables/daily.yml", "generated_tables/weekly.yml", "mason.yml", "roles.yml", "sources/shop.yml"];
@@ -183,7 +184,7 @@ function deploySeenProblems(text: string, width: number | null, failed: boolean 
 }
 
 /** Every step mason deploy gives, in every state: its own, never the service's. */
-const OWN_STEP = /^ {2}(mason deploy --replica (acme\/shop|<org>\/<name>)|mason replica (status|upgrade) acme\/shop|mason replica list acme|mason deploy --help|mason login|mason init|unset MASON_CLOUD_URL|chmod (600|700) \S+)(\s|$)/;
+const OWN_STEP = /^ {2}(mason deploy --replica (acme\/shop|<org>\/<name>)|mason replica (status|upgrade) acme\/shop|mason replica list acme|mason deploy --help|mason login|mason init|unset MASON_CLOUD_URL|MASON_CLOUD_URL=<address> mason login|chmod (600|700) \S+)(\s|$)/;
 
 /**
  * One run in `cwd`, held at once to carrying no secret on either stream, and to the service's values never shaping it
@@ -1439,6 +1440,103 @@ test("mason deploy asks the replica's Mason before it sends: a pin that fits nei
   assert.equal(unpinned.a.code, 0, unpinned.a.stdout);
   assert.equal(unpinned.asked.length, 1);
   assert.equal(posts(unpinned.requests).length, 1);
+});
+
+/** A replica as the service says it, served at `service` (docs/HOSTED-API.md `Replica.service`). */
+const servedAt = (service: unknown): Reply => ({ status: 200, body: { replica: { ...(replicaSaying() as { body: { replica: Record<string, unknown> } }).body.replica, service } } });
+
+test("mason deploy never sends a project to an address the service says does not serve the replica: a replica.service naming another origin stops it before the POST — exit 1, code refused, the address said and the way out — and the other address receives nothing at all, the token included (issue 1235)", async () => {
+  const { root } = project();
+  // a fake at the other address: nothing may reach it, not a request, not the token
+  const other = await fakeService({});
+  try {
+    for (const [what, service] of [["another port of this machine", other.url], ["another host", "https://other.example.com"],
+      ["another host, its default port written and a trailing slash", "https://Other.Example.com:443/"]] as const) {
+      // compared and said as the URL parser prints it
+      const shown = new URL(service).origin;
+      for (const ci of [true, false]) {
+        const token = newToken(ci ? "ci" : "pat"); SECRETS.push(token);
+        const { a, requests, asked, url } = await deployWith({ replica: servedAt(service) }, root, ["--replica", "acme/shop", "--json"], { MASON_TOKEN: token });
+        const where = `${what}, a ${ci ? "CI token" : "person's token"}`;
+        assert.equal(a.code, 1, `${where}: ${a.stdout}`);
+        assert.equal(asked.length, 1, where);
+        assert.deepEqual(requests, [], `${where}: nothing sent, no POST to /deploys`);
+        const v = JSON.parse(a.stdout) as { error: { code: string; message: string; why: string; fix: string }; next: Array<{ command: string }> };
+        assert.deepEqual(v.error, { code: "refused", message: `acme/shop is served at ${shown}, not at ${url}, so nothing was sent`,
+          why: `the service at ${url} says another address serves acme/shop, and mason deploy sends a project or a login only to the address you set`,
+          fix: `run MASON_CLOUD_URL=${shown} mason login, then run mason deploy again with MASON_CLOUD_URL=${shown} set` }, where);
+        assert.deepEqual(v.next.map((n) => n.command), ["mason replica status acme/shop"], where);
+      }
+    }
+    // a person's run: the same words, on stderr
+    const person = await deployWith({ replica: servedAt("https://other.example.com") }, root, ["--replica", "acme/shop"]);
+    assert.equal(person.a.code, 1, person.a.stderr);
+    assert.deepEqual(person.requests, []);
+    assert.equal(person.a.stderr, `✗ mason deploy: acme/shop is served at https://other.example.com, not at ${person.url}, so nothing was sent\n` +
+      `  why   the service at ${person.url} says another address serves acme/shop, and mason deploy sends a project or a login only to the address you set\n` +
+      "  fix   run MASON_CLOUD_URL=https://other.example.com mason login, then run mason deploy again with MASON_CLOUD_URL=https://other.example.com set\n\n" +
+      "Next:\n  mason replica status acme/shop                where it is served\n");
+    // the dry run asks the same question, and stops the same way
+    const dry = await deployWith({ replica: servedAt(other.url) }, root, ["--replica", "acme/shop", "--dry-run", "--json"]);
+    assert.equal(dry.a.code, 1, dry.a.stdout);
+    assert.equal((JSON.parse(dry.a.stdout) as { error: { code: string } }).error.code, "refused");
+    // an answer this CLI cannot otherwise read (a pending change of a newer service's) still says where it is served: it stops
+    const odd = await deployWith({ replica: { status: 200, body: { replica: { name: "shop", pending: [{ change: "resize" }], service: other.url } } } }, root, ["--replica", "acme/shop", "--json"]);
+    assert.equal(odd.a.code, 1, odd.a.stdout);
+    assert.deepEqual(odd.requests, [], "an unreadable answer naming another address: nothing sent");
+  } finally { await other.close(); }
+  assert.deepEqual(other.requests, [], "the other address received nothing at all");
+});
+
+test("mason deploy: a replica.service that names the address asked, as the URL parser prints it, or none, goes on as before (issue 1235)", async () => {
+  const { root } = project();
+  for (const [what, replica] of [["the address asked", (base: string) => servedAt(base)], ["the address asked, with a trailing slash", (base: string) => servedAt(`${base}/`)],
+    ["the address asked, its numbers written with zeros", (base: string) => servedAt(base.replace("127.0.0.1", "127.000.000.001"))],
+    ["absent", () => replicaSaying()], ["null", () => servedAt(null)]] as const) {
+    const { a, requests, asked } = await deployWith({ replica }, root, ["--replica", "acme/shop", "--json"]);
+    assert.equal(a.code, 0, `${what}: ${a.stdout}`);
+    assert.equal(asked.length, 1, what);
+    assert.equal(posts(requests).length, 1, `${what}: sent`);
+  }
+});
+
+test("mason deploy: a replica.service that is no origin — a path, a query, a fragment, a user and password, plain http to another host, another scheme, not a URL, not a string — refuses the answer whole, and nothing is sent (issue 1235)", async () => {
+  const { root } = project();
+  for (const service of ["https://other.example.com/eu", "https://other.example.com/?region=eu", "https://other.example.com/#eu", "https://user:pw@other.example.com",
+    "http://other.example.com", "ftp://other.example.com", "other.example.com", "", 443, { origin: "https://other.example.com" }]) {
+    const what = JSON.stringify(service);
+    const { a, requests, asked } = await deployWith({ replica: servedAt(service) }, root, ["--replica", "acme/shop", "--json"]);
+    assert.equal(a.code, 1, `${what}: ${a.stdout}`);
+    assert.equal(asked.length, 1, what);
+    assert.deepEqual(requests, [], `${what}: nothing sent`);
+    const e = (JSON.parse(a.stdout) as { error: { code: string; message: string } }).error;
+    assert.equal(e.code, "failed", what);
+    assert.match(e.message, /answered GET \/v1\/replicas\/acme\/shop\?project=1 with 200, where what the replica runs was asked for$/, what);
+    assert.doesNotMatch(a.stdout, /other\.example|user:pw/, `${what}: the value is never printed`);
+  }
+  // the token in the address: refused whole, as every answer is, and never printed
+  const token = newToken("ci"); SECRETS.push(token);
+  const carrying = await deployWith({ replica: servedAt(`https://${token}.example.com`) }, root, ["--replica", "acme/shop", "--json"], { MASON_TOKEN: token });
+  assert.equal(carrying.a.code, 1, carrying.a.stdout);
+  assert.deepEqual(carrying.requests, []);
+});
+
+test("mason deploy: a 421 with the failure shape is said in the service's words and stops the deploy — its code refused, its next step the CLI's own: set MASON_CLOUD_URL to the address it names, and log in there (issue 1235)", async () => {
+  const { root } = project();
+  const misdirected: Reply = { status: 421, body: { error: { code: "misdirected", message: "acme/shop is served at https://other.example.com", fix: "use https://other.example.com" },
+    next: [{ command: "mason destroy" }] } };
+  // to the question: nothing is sent
+  const { a, requests } = await deployWith({ replica: misdirected }, root, ["--replica", "acme/shop", "--json"]);
+  assert.equal(a.code, 1, a.stdout);
+  assert.deepEqual(requests, [], "nothing sent");
+  const v = JSON.parse(a.stdout) as { error: { code: string; message: string; why: string; fix: string }; next: Array<{ command: string; what: string }> };
+  assert.deepEqual(v.error, { code: "refused", message: "acme/shop is served at https://other.example.com", why: "the service said misdirected, HTTP 421", fix: "use https://other.example.com" });
+  assert.deepEqual(v.next, [{ command: "MASON_CLOUD_URL=<address> mason login", what: "set MASON_CLOUD_URL to the address it names, and log in there" }]);
+  // to the POST (a service that does not answer the question): the same words and step, never the POST's own
+  const posted = await deployWith({ post: misdirected }, root, ["--replica", "acme/shop"]);
+  assert.equal(posted.a.code, 1, posted.a.stderr);
+  assert.equal(afterPlan(posted.a.stderr), "✗ mason deploy: acme/shop is served at https://other.example.com\n  why   the service said misdirected, HTTP 421\n  fix   use https://other.example.com\n\n" +
+    "Next:\n  MASON_CLOUD_URL=<address> mason login         set MASON_CLOUD_URL to the address it names, and log in there\n");
 });
 
 /** The replica's answer with the project it runs now (docs/HOSTED-API.md "What the deploy changes"): `files` (relative

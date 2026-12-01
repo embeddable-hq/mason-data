@@ -119,6 +119,7 @@ retries one by itself.
 | `POST /oauth/device/code` | `429 { "error": "slow_down" }`: too many sign-ins from one address | stops: code `failed`, "try again in a few minutes"; it is not polled again |
 | `GET /v1/me` | `403` with the failure shape, code `refused`, next `mason login`: a CI token (`masondata_ci_…`) cannot say who a person is | says its words as the service wrote them, code `refused` (below) |
 | any, `/oauth/revoke` included | `400`, `413` or `415`: a body the service cannot read | stops with the status; `mason logout` still removes the login, and says it was NOT revoked |
+| any `/v1/` | `421` with the failure shape: this address does not serve what was asked for, and the words name the one that does | says its words as the service wrote them, code `refused`, and its own next step: set `MASON_CLOUD_URL` to the address it names, and log in there (below, "Failures of `/v1/`") |
 | any | another status, or a body that is not JSON | a failure naming the request and the status, never the body |
 
 ## Replicas: `mason replica`
@@ -270,6 +271,7 @@ service asks for (`the service asks for another try in 30 s`); the CLI does not 
 | `createdAt` | ISO 8601 with its zone |
 | `allowlist` | the address ranges that may query it, each IPv4 or IPv6 with its prefix length; at most 1000 |
 | `page` | optional: the replica's page in the service's web app, where its allowlist is set; an absolute URL on the service's own origin, with no user or password, tested as the URL parser prints it (one elsewhere refuses the answer). `mason replica create` prints it when the replica is ready, `status` beside its other facts |
+| `service` | optional: the address that serves this replica's deploys, users, project and web page, as an absolute origin (`https://host[:port]`), with no path, query, fragment, user or password. A service sends it only when that is not the address the CLI asked. Absent or `null` means the address asked serves it. It is held as the base URL is: `https`, or plain `http` only to this machine. It is read and compared as the URL parser prints it, so `https://Other.Example.com:443/` is `https://other.example.com`. One outside that shape refuses the answer whole. `mason replica status` shows it as a row (`served at`), and `list` on the replica's line. `mason deploy` sends nothing when it names another origin ("What the CLI checks before it sends anything"). The CLI never sends a request, or the token, to it by itself |
 | `pending` | what of its region's work is not done, at most 16: `[{ change: "create" \| "allowlist" \| "upgrade", state: "pending" \| "failed", attempts, failure?, nextAttemptAt? }]`, `failure` a sentence (said as one line), `nextAttemptAt` ISO 8601 |
 | `mason` | optional: the Mason it runs, `{ version, latest, next }`. `version` is the Mason version the replica runs; `latest` the newest the service offers, never older than `version`; `next` a newer version already installed on the replica, which starts with the first deploy of a project pinned to its release line (newer than `version`, never newer than `latest`), or `null` (or absent) for none. Each version is `x.y.z` (digits, no `v`, nothing after). Absent or `null` for a service that does not say it: `mason replica status` then shows no version, and `mason deploy` leaves the pin to the replica. One present that does not hold refuses the answer whole. `status` shows it as a row, and names `mason replica upgrade` as a next step while the replica is `ready` and `latest` is newer than both `version` and `next` |
 | `deletion` | in one replica's answer (`GET …/{name}`, a `DELETE`'s): [`Deletion`](#deletion), always while `state` is `deleted`, optional while it is `deleting` (absent or `null` for a replica deleted another way, as from the service's web app: the CLI then says it is being deleted and nothing more), and never in any other state. One present is held whole: a malformed one refuses the answer |
@@ -280,7 +282,7 @@ outside the set it knows, so a service sends a change only to a CLI that knows i
 change that version does not know, so an older CLI does not see it. `"upgrade"` is sent only to `mason-cli` 0.12.0 or
 later.
 
-`--json` prints each replica with these keys, `page`, `failure`, `nextAttemptAt` and `mason` `null` when absent; `status` and
+`--json` prints each replica with these keys, `page`, `service`, `failure`, `nextAttemptAt` and `mason` `null` when absent; `status` and
 `delete` print its deletion beside it, as `deletion` (`null` while it is in none, or when the service gave none).
 
 **What is tested first.** Before any value is held to its grammar, every string of each answer, each key included, is
@@ -535,6 +537,19 @@ tables (a refused one is said, and does not stop the deploy, as it does not stop
 **What the replica runs.** Once signed in, the CLI asks `GET /v1/replicas/{org}/{name}?project=1` (below, "What the
 deploy changes"), once, before anything is sent.
 
+**Where the replica is served.** `mason deploy` never sends a project to an address the service says does not serve
+that replica. The answer's `replica.service` is read first, on its own, whatever else the answer holds.
+- When it names an origin other than the base URL's, nothing is sent. The deploy stops with code `refused`, exit 1:
+  "<org>/<name> is served at <service>, not at <base URL>, so nothing was sent". The fix is "run
+  MASON_CLOUD_URL=<service> mason login, then run mason deploy again with MASON_CLOUD_URL=<service> set". A CI token
+  stops the same way.
+- When it is absent, `null` or the base URL's own origin, the deploy goes on as before.
+- When it is outside `Replica`'s shape for it, the answer is refused whole (code `failed`), and nothing is sent.
+- A `421` to the question stops the deploy too, said in the service's words ("Failures of `/v1/`").
+
+The CLI never follows the address by itself, and never sends the token there. A login stays saved under the origin it
+was made at, and a Bearer header never travels to another address.
+
 **The replica's Mason.** When the project has a pin and the answer is `200` and carries `Replica`'s `mason`, a project the replica would not run is refused before
 anything is sent: its pin must fit `mason.version` or `mason.next`, by the image's own rule (the same release line, at
 that version or later than the pin). The refusal (code `refused`, exit 1) names the pin and both versions, and the ways
@@ -542,9 +557,10 @@ out: write the project for the replica's Mason (`npx @mason-data/cli@<version>` 
 replica upgrade <org>/<name>` when `mason.latest` would run it. Everything else cannot tell, and the deploy is sent as
 before, the check left to the replica, whose image refuses such a project itself: a `200` without `mason` (a service
 that does not say it), a `200` this CLI cannot read (outside `Replica` as it knows it: a `pending` change it does not
-know, a `mason` it does not take, another replica's name, not JSON), any other status, and no answer. One exception: a
-`200` that carries the token or the shape of one, in any value (a file of the replica's project included) or in the
-service's words, is refused whole (code `failed`, exit 1, nothing sent), as every answer is. `mason replica status` and `mason replica upgrade` hold the same
+know, a `mason` it does not take, another replica's name, not JSON), any other status but a `421`, and no answer. One
+exception: a `200` that carries the token or the shape of one, in any value (a file of the replica's project included)
+or in the service's words, is refused whole (code `failed`, exit 1, nothing sent), as every answer is. Where the
+replica is served (above) decides before all of this. `mason replica status` and `mason replica upgrade` hold the same
 answer strictly: there an answer outside the contract is refused. A project with no `mason.yml` is not checked, as the
 image runs it. No database is connected
 to. A project a start would refuse is refused here, in the CLI's failure shape, and nothing is sent. A sources file
@@ -1108,6 +1124,10 @@ Nothing in it decides what the CLI does; its words are shown, never obeyed:
   (`mason destroy`, `mason ui --ssh <anywhere>`, a shell line), and a coding agent runs the step it is given. The next
   step is the CLI's own, by status: `mason login` ("sign in again") for a `401` or `403`, else `mason login` ("try
   again in a moment").
+- A `421` says that this address does not serve what was asked for. Its `message`, `why` and `fix` should name the
+  address that does, since they are what a person reads. Its code is `refused`. Whatever the command, its one next
+  step is `MASON_CLOUD_URL=<address> mason login` ("set MASON_CLOUD_URL to the address it names, and log in there"),
+  with `<address>` as written: the CLI never puts the service's address in a step, and never goes there by itself.
 
 ## Tokens
 

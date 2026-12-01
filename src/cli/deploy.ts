@@ -77,7 +77,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { errorJson, exitOf, failed, jsonText, parseCommand, reportText, serviceStyle, strict, withEnd, type CommandSpec, type Failure, type NextStep } from "./command.ts";
-import { call, tooLarge, carriesNoSecret, carriesSecret, failureShape, isFailure, isServiceTime, serviceFailure, serviceNext, serviceOf, serviceText, unexpected, type Answer } from "./hosted.ts";
+import { call, tooLarge, carriesNoSecret, carriesSecret, failureShape, isFailure, isServiceTime, MISDIRECTED, serviceAddress, serviceFailure, serviceNext, serviceOf, serviceText, unexpected, type Answer } from "./hosted.ts";
 import { replicaOf, replicaText, REPLICA_ENV, tokenFor, type Replica } from "./replica.ts";
 import { canAsk, pinRefusal, replicaAnswer, typedBack, wordless } from "./replica-hosted.ts";
 import { heldProject, heldRemoves, heldShortages, MAX_DEPLOY_ANSWER, planOf, planRows, removedText, RESYNC, type Plan, type TableSize } from "./deploy-plan.ts";
@@ -204,10 +204,13 @@ export const DEPLOY: CommandSpec & { needs: "files" } = {
   version, or whose answer cannot be read, leaves the check to the replica, which refuses such a project itself;
   a JSON answer that carries the login's token, or a token's shape, anywhere (its words included) is refused,
   and nothing is sent.
+  When the service says another address serves the replica (or answers 421), nothing is sent: it says both
+  addresses and the way out, MASON_CLOUD_URL=<address> mason login, then mason deploy again with that
+  MASON_CLOUD_URL set. It never sends the project or the login to that address by itself.
 
   Exit status: 0 the replica runs it (or a dry run printed); 1 refused here (a removal not confirmed included; on
-  a dry run signed in, a pin the replica would not run or an answer carrying the token too) or by the service
-  (unconfirmed_removal included), refused by Mason on the replica (its words printed as they came, the code the CLI's own), the deploy failed, or the service answered
+  a dry run signed in, a pin the replica would not run, a replica served at another address or an answer carrying
+  the token too) or by the service (unconfirmed_removal included), refused by Mason on the replica (its words printed as they came, the code the CLI's own), the deploy failed, or the service answered
   outside its contract; 2 a wrong command line; 124 the wait timed out (nothing stopped: the deploy's id says where
   to look; or, before one was sent, no deploy was made). Whatever the service sends, it never makes the exit 0, 2
   or 124.
@@ -528,6 +531,17 @@ const stateLine = (s: DeployState): string => `${STATUS_WORDS[s.status]}${s.phas
 /** How large the answer to the replica's question may be: it carries the project the replica runs (1 MiB of files at
  *  most, each escaped in JSON) beside the replica. */
 export const MAX_PROJECT_ANSWER = 8 * 1024 * 1024;
+/**
+ * A REPLICA SERVED AT ANOTHER ADDRESS (`Replica.service`): nothing was sent, and nothing is sent there by the CLI. The
+ * way out is the person's: log in at that address and deploy with it set. Code `refused`, exit 1.
+ */
+export function servedElsewhere(name: string, at: string, base: string): Failure {
+  return { message: `${name} is served at ${at}, not at ${base}, so nothing was sent`, code: "refused",
+    why: `the service at ${base} says another address serves ${name}, and mason deploy sends a project or a login only to the address you set`,
+    fix: `run MASON_CLOUD_URL=${at} mason login, then run mason deploy again with MASON_CLOUD_URL=${at} set`,
+    next: [[`mason replica status ${name}`, "where it is served"]] };
+}
+
 /** What the deploy changes on the replica, or why it cannot be shown. */
 export interface Planned { plan: Plan | null; unknown: string | null }
 
@@ -537,17 +551,30 @@ export interface Planned { plan: Plan | null; unknown: string | null }
  * 200 this CLI reads whole decides either: one it cannot read, a service that says neither, no answer or any other
  * status cannot tell — the pin is left to the replica's image, the plan said unknown with why, never guessed — and the
  * deploy goes on. But an answer that carries a secret, in any value (a file's text included) or the service's words, is
- * refused whole, as every answer is. A Failure: the pin's refusal, or such an answer.
+ * refused whole, as every answer is. And the address decides before anything else is read: a 421, or a `replica.service`
+ * naming another origin (issue 1235), stops the deploy, and a `service` that is no origin refuses the answer whole. A
+ * Failure: the pin's refusal, a replica served elsewhere, or such an answer.
  */
 export async function replicaNow(service: Parameters<typeof call>[0], r: Replica, token: string, project: ProjectFolder, files: readonly DeployFile[]): Promise<Planned | Failure> {
   const secrets = [token], name = replicaText(r);
   const cannot = (why: string): Planned => ({ plan: null, unknown: why });
   const asked = await call(service, "GET", `/v1/replicas/${r.org}/${r.name}?project=1`, { token, maxBytes: MAX_PROJECT_ANSWER });
   if (isFailure(asked)) return cannot(`the service did not answer when asked what ${name} runs (${asked.message})`);
+  // a 421: the service says this address does not serve the replica, so nothing is sent here; its words name the one that does
+  if (asked.status === MISDIRECTED) return serviceFailure(asked, secrets) ?? unexpected(service, asked, "what the replica runs was asked for");
   if (asked.status !== 200) return cannot(`the service answered ${asked.status} when asked what ${name} runs`);
   const j = asked.json;
   if (j !== undefined && (!carriesNoSecret(wordless(j), secrets) || !wordsCarryNoSecret(j, secrets))) {
     return unexpected(service, asked, "what the replica runs was asked for");
+  }
+  // WHERE THE REPLICA IS SERVED (issue 1235), read on its own, whatever the rest of the answer holds: another origin
+  // stops the deploy before anything is sent, and one that is no address refuses the answer whole (fail closed). It is
+  // never followed: the project and the login never travel to an address the person did not set
+  const said = obj(j) && obj(j.replica) ? j.replica.service : undefined;
+  if (said !== undefined && said !== null) {
+    const at = serviceAddress(said, secrets);
+    if (at === null) return unexpected(service, asked, "what the replica runs was asked for");
+    if (at !== service.base) return servedElsewhere(name, at, service.base);
   }
   const held = replicaAnswer(service, asked, r, secrets);
   if (held === null) return cannot(`this mason cannot read the service's answer about ${name} (an answer outside the contract it knows)`);
