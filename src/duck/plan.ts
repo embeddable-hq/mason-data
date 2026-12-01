@@ -9,7 +9,7 @@ import { deparseSync, QuoteUtils } from "pgsql-deparser";
 import type { Node } from "libpg-query";
 import { HELD_ROW_INPUT, HELD_TYPE_INPUT } from "../api/postgres/schema.ts";
 import { CATALOG_FORMS, heldName, heldType, isHeldArray, PARAM_ARRAYS, type SourceForms } from "./held-types.ts";
-import { collationOids, functionsCalled, outputExpressions, textOrdering, type TreeValue } from "./pgtree.ts";
+import { collationOids, FIRST_USER_OID, functionsCalled, outputExpressions, textOrdering, type TreeValue } from "./pgtree.ts";
 import { gapRefusal, StatementError, type DuckPlan } from "./statement.ts";
 import { parseSql } from "../api/postgres/parser.ts";
 import { analyze, catalogRows, readParameters } from "./analyze.ts";
@@ -548,6 +548,19 @@ async function heldRefusal(catalog: Parameters<typeof catalogRows>[0], tree: Tre
     "read the value, or its text (x::text); = and GROUP BY are answered where equal values have one text", text);
 }
 
+/** The relations of Postgres's own catalog a statement reads (`FIRST_USER_OID`: every one initdb made, pg_catalog's and
+ *  information_schema's), named, refused by the gap `catalog-beside-synced`; null when it reads none. A statement of the
+ *  catalog alone never reaches a plan (src/api/postgres/translate.ts sends it to the catalog Postgres) */
+async function catalogReadRefusal(catalog: Parameters<typeof catalogRows>[0], tree: TreeValue, text: string): Promise<StatementError | null> {
+  const relids = analysedRelations(tree).filter((r) => r < FIRST_USER_OID);
+  if (relids.length === 0) return null;
+  const names = (await catalogRows(catalog, `SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace ` +
+    `WHERE c.oid IN (${relids.join(", ")}) ORDER BY 1`)).map(([name]) => name!);
+  const named = names.length === 0 ? "a table of Postgres's catalog" : names.join(", ");
+  return gapRefusal("catalog-beside-synced", `Mason cannot answer a query that reads ${named} together with the synced data`,
+    "query the catalog in a statement of its own, and the synced tables in another; to look a table up in the catalog, name it in a string (WHERE c.relname = 'orders')", text);
+}
+
 /** A statement's plan. `wireBound`: its rows are bounded by a row count an Execute sets on the wire, which its SQL
  *  does not say (src/duck/rewrite.ts markBounds; the listener asks for it where PlannedSql.unboundedLateral says so).
  *  `grants`: the session's role (src/duck/grants.ts), held after the analysis; null for a session with no role where
@@ -572,6 +585,12 @@ export async function planDuck(options: PlanOptions): Promise<DuckPlan> {
     throw new StatementError({ code: f.C ?? "XX000", message: f.M ?? "Postgres refused the statement", ...(f.D ? { detail: f.D } : {}), ...(hint ? { hint } : {}),
       ...(f.P ? { position: Number(f.P) } : {}) }, text);
   }
+  // A READ OF POSTGRES'S CATALOG (issue 1095): the synced data holds no pg_catalog or information_schema, only an
+  // imitation of its own that answered other rows, so a statement that reads one beside a synced table is refused by
+  // name. Every relation it reads is in the analysed tree's range tables, at every depth (a join, a sublink, a WITH
+  // query, a LATERAL, a set operation's arm); a view's definition is analysed when its expansion is planned below
+  const catalogRead = await catalogReadRefusal(catalog, analysis.tree, text);
+  if (catalogRead !== null) throw catalogRead;
   // A VIEW is answered as Postgres answers it, by its definition in its place (src/duck/views.ts): the statement so
   // written is planned from the start, its parameters typed as this one's were. Its errors are the expanded text's, so
   // they carry no position into this one

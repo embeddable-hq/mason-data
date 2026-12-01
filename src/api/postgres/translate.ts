@@ -2,7 +2,9 @@
  * WHAT A STATEMENT IS, from Postgres 18's own parse tree (parser.ts), decided by node kind, never by text:
  *
  *   - a SELECT that reads any table outside pg_catalog / information_schema: DuckDB's (`duckdb`), planned by the
- *     catalog Postgres and rewritten (src/duck/plan.ts) — the text here is only what the plan is made from;
+ *     catalog Postgres and rewritten (src/duck/plan.ts) — the text here is only what the plan is made from. One that
+ *     also reads a relation of the catalog is refused there by name, from the analysed tree (`catalog-beside-synced`,
+ *     issue 1095): the synced data holds no Postgres catalog;
  *   - a CATALOG statement (one that reads only `pg_catalog` / `information_schema`, or no table at all: `SELECT
  *     version()`, `SELECT 1`): forwarded by the server to the Postgres inside the process (catalog.ts), which answers it
  *     as Postgres;

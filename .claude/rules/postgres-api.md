@@ -30,7 +30,10 @@ differ from Postgres — the engine's own rules (what is answered, what is refus
   a deadline per statement — `statementMs`, `MASON_PG_CATALOG_TIMEOUT_MS` — since it runs synchronously on whatever
   thread hosts it): `pg_catalog` and `information_schema` statements, and a statement that reads no table at all
   (`SELECT version()`, `SELECT 1`, `current_setting(…)`), are forwarded, under per-session statement names, and the
-  reply relayed byte for byte, never hand-answered from text matching. Its database is C, so a statement of no table
+  reply relayed byte for byte, never hand-answered from text matching. **A SELECT that reads a relation of the catalog
+  beside a synced table is refused by name** (`catalog-beside-synced`, src/duck/plan.ts `catalogReadRefusal`, issue
+  1095): every relation below `FIRST_USER_OID` in the analysed range tables, at any depth and through a view's
+  definition. Why: it went to the synced data, whose own imitation of the catalog answered other rows. Its database is C, so a statement of no table
   whose analysis ORDERS text under a collation that is not byte order (`SELECT 'a' < 'B'` under en_US or ICU, a VALUES
   sorted, a `COLLATE "und-x-icu"`) is the synced data's instead (`ordersText`, src/duck/plan.ts: one analysis, 5 to
   13 ms measured on a loaded laptop, so asked only of a statement of no table whose raw tree has a sort, `<`, `>`,
