@@ -572,6 +572,8 @@ test("a switch of publication on a running project, with a transaction open acro
 // polling while CREATE_REPLICATION_SLOT waited on the transaction — took that mark and ended it: the transaction then
 // committed before the slot's start, and its insert, update and delete reached neither the poll nor the stream. No
 // catch-up whose poll may precede the slot counts as the slot's: the table is caught up again once the slot exists.
+// (Since issue 1212 a catch-up also waits for the transactions that write its table, so big's waits for the transaction
+// too: its whole read's poll runs while the slot waits, and covers nothing.)
 test("a slot made again while a table's catch-up runs beside it, a transaction open across the slot's creation: caught up again once the slot exists, nothing lost", { skip }, async () => {
   const db = `${tag}_sr`, url = urlOf(db);
   psql(adminUrl!, `CREATE DATABASE ${db}`);
@@ -621,9 +623,11 @@ test("a slot made again while a table's catch-up runs beside it, a transaction o
     sync.kick();
     await until("CREATE_REPLICATION_SLOT waiting on the open transaction", () =>
       psql(adminUrl!, `SELECT count(*) FROM pg_stat_activity WHERE datname = '${db}' AND backend_type = 'walsender' AND query LIKE 'CREATE_REPLICATION_SLOT%'`) !== "0", from);
-    // big's copy and its catch-up poll run while the slot waits: before the transaction commits
+    // big's copy and its catch-up poll run while the slot waits: before the transaction commits. Since issue 1212 that
+    // poll covers nothing while T, which writes big, is open: big is swapped in still behind, and its catch-up waits
+    // for T, said, before it polls again
     copy.release();
-    await until("big's catch-up while the slot waits", () => logged.slice(from).some((l) => l.startsWith("caught up public.big by one poll after its whole read")), from);
+    await until("big's catch-up waiting for T while the slot waits", () => logged.slice(from).some((l) => l.startsWith("public.big: a transaction that writes it is open on the database")), from);
     assert.ok(!logged.slice(from).some((l) => l.startsWith("made replication slot")), `the slot is not made yet:\n${logged.slice(from).join("\n")}`);
     open.stdin.end("COMMIT;\n");
     await exited;

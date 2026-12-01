@@ -765,6 +765,152 @@ test("mason add's sync: --sync writes the entry's sync: alone, comments kept; a 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("the asked sync's grammar (mason add --sync, /api/pick): did you mean `default`, default with nothing after it, and plain spaces only (the review of PR 1224)", async () => {
+  const T = await import("../src/lib/table-sync.ts" as string) as Record<string, unknown>;
+  const asked = T.parseAskedSync as (v: unknown) => { mode: string } | { problem: string };
+  const problem = (v: string): string => (asked(v) as { problem?: string }).problem ?? "taken";
+  const FORMS = "default (the file's, for all tables), off, poll <interval> (poll 5s, poll 5m or poll 1h) or replication";
+  assert.equal(problem("DEFAULT"), `DEFAULT is not a sync — did you mean \`default\`? Write ${FORMS}`);
+  assert.equal(problem("defualt"), `defualt is not a sync — did you mean \`default\`? Write ${FORMS}`);
+  assert.equal(problem("OFF"), `OFF is not a sync — did you mean \`off\`? Write ${FORMS}`, "as the file's grammar says it");
+  assert.equal(problem("default poll 1h"), "default takes nothing after it: write default alone (the file's sync, for all tables), or poll 1h");
+  assert.equal(problem("default 1h"), "default takes nothing after it: write default alone (the file's sync, for all tables), or poll 1h");
+  assert.equal(problem("default poll"), "default takes nothing after it: write default alone (the file's sync, for all tables)");
+  // only plain spaces and tabs: a no-break space is refused, wherever it is, never read as a space
+  assert.equal(problem(" default"), `" default" holds a space that is not a plain space (U+00A0): write ${FORMS}, with plain spaces`);
+  assert.match(problem("poll 1h"), /holds a space that is not a plain space \(U\+00A0\)/);
+  assert.match(problem("off "), /\(U\+2003\)/);
+  assert.deepEqual(asked(" default\t"), { mode: "default" });
+  assert.deepEqual(asked("  poll  1h "), { mode: "poll", every: "1h", seconds: 3600 });
+});
+
+test("the sources file's top sync: written in place, its comment kept, or a line of its own over tables: (issue 1218)", () => {
+  const set = (text: string, sync: unknown): string => { const r = (S as unknown as { withFileSync: (t: string, s: unknown) => { text: string } | { problem: string } }).withFileSync(text, sync); assert.ok("text" in r, JSON.stringify(r)); return r.text; };
+  assert.equal(typeof (S as unknown as Record<string, unknown>).withFileSync, "function", "src/cli/sources.ts exports withFileSync");
+  const mine = `${head}sync: off   # the default\ntables:   # synced\n  customers: {}\n`;
+  assert.equal(set(mine, poll("1h", 3600)), mine.replace("sync: off   # the default", "sync: poll 1h   # the default"));
+  const none = `${head}tables:\n  customers: {}\n`;
+  assert.equal(set(none, poll("5m", 300)), `${head}sync: poll 5m\ntables:\n  customers: {}\n`);
+  assert.equal(set(none, OFF), `${head}sync: off\ntables:\n  customers: {}\n`);
+  // a file written with CRLF: the line it adds ends as the file's do
+  assert.equal(set(none.replace(/\n/g, "\r\n"), OFF), `${head}sync: off\ntables:\n  customers: {}\n`.replace(/\n/g, "\r\n"));
+  // what it wrote reads back as that sync, the entries as they were
+  const back = parse(set(mine, poll("15m", 900))) as Sources.SourceFile;
+  assert.deepEqual([back.sync, back.tables.map((e) => [e.name, e.sync])], [poll("15m", 900), [["customers", null]]]);
+});
+
+test("the sync for all tables (issue 1218): only the top sync: written; a table's own kept unless switched; a big table a poll would scan keeps its sync on its own entry unless ticked; every table whose sync changes listed with its size and what its first read costs", async () => {
+  const E = await import("../src/cli/source-edit.ts" as string) as Record<string, unknown>;
+  assert.equal(typeof E.setSyncForAll, "function", "src/cli/source-edit.ts exports setSyncForAll");
+  type Plan = { sync: string; now: unknown; own: string[]; changed: number; already: boolean;
+    tables: Array<{ table: string; now: { value: string; from: string }; after: { value: string; from: string }; rows: number | null; bytes: number | null; big: boolean; kept: boolean; cost: { busyPercent: number } | null; firstPoll: { rows: number; scanSeconds: number; basis: string } | null }> };
+  const setAll = E.setSyncForAll as (at: unknown, db: unknown, o: { sync: unknown; switchOwn: boolean; big: string[] }) => Plan;
+  const toEdit = E.sourceToEdit as (folder: string, root: string, read: () => unknown) => unknown;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mason-sync-all-"));
+  const folder = path.join(root, "mason");
+  fs.mkdirSync(path.join(folder, "sources"), { recursive: true });
+  const file = path.join(folder, "sources", "app.yml");
+  const big = table({ table: "events_big", rows: 22_000_000 });
+  const db = { tables: [...CATALOG, big], database: "shop" };
+  const edit = (text: string) => { fs.writeFileSync(file, text); return toEdit(folder, root, () => S.readSource(folder, root, {})); };
+  const text = "kind: postgres\nurl: postgres://me@localhost/shop\nsync: off   # every table\ntables:   # synced\n  customers: {}   # every column\n" +
+    "  orders:\n    columns: [id, status]\n    sync: poll 5m   # this one more often\n  events_big: {}\n";
+  try {
+    // OFF → EVERY HOUR: only the top sync: line; orders keeps its own; the big table keeps off, written on its entry
+    const r = setAll(edit(text), db, { sync: poll("1h", 3600), switchOwn: false, big: [] });
+    assert.equal(fs.readFileSync(file, "utf8"), text.replace("sync: off   # every table", "sync: poll 1h   # every table").replace("  events_big: {}\n", "  events_big:\n    sync: off\n"));
+    assert.deepEqual([r.sync, r.now, r.own, r.changed, r.already], ["poll 1h", { value: "off", from: "file" }, ["public.orders"], 1, false]);
+    const by = new Map(r.tables.map((x) => [x.table, x]));
+    assert.deepEqual([...by.keys()], ["public.customers", "public.events_big"], "the table that changes, and the big one a poll would scan");
+    const c = by.get("public.customers")!;
+    assert.deepEqual([c.now, c.after, c.rows, c.bytes, c.big, c.kept, c.cost], [{ value: "off", from: "file" }, { value: "poll 1h", from: "file" }, 3, 8192, false, false, null]);
+    assert.deepEqual([c.firstPoll!.rows, c.firstPoll!.basis], [3, "assumed"], "its first read: a scan of the whole table");
+    const b = by.get("public.events_big")!;
+    assert.deepEqual([b.now.value, b.after, b.big, b.kept, b.firstPoll], ["off", { value: "off", from: "entry" }, true, true, null], "kept: no read, its sync on its own entry");
+    assert.equal(b.cost!.busyPercent, Math.round((22_000_000 / 1_800_000) / 3600 * 100), "each poll's cost at the interval asked");
+    // asked again: nothing written
+    assert.equal(setAll(edit(fs.readFileSync(file, "utf8")), db, { sync: poll("1h", 3600), switchOwn: false, big: [] }).already, true);
+    // THE BIG TABLE TICKED: it follows the poll, with no entry of its own
+    setAll(edit(text), db, { sync: poll("1h", 3600), switchOwn: false, big: ["public.events_big"] });
+    assert.ok(fs.readFileSync(file, "utf8").endsWith("  events_big: {}\n"), fs.readFileSync(file, "utf8"));
+    // THE TABLES WITH THEIR OWN SWITCHED TOO: orders' own sync: taken off, its columns and the rest kept
+    const sw = setAll(edit(text), db, { sync: poll("15m", 900), switchOwn: true, big: ["public.events_big"] });
+    assert.match(fs.readFileSync(file, "utf8"), /\n {2}orders:\n {4}columns: \[id, status\]\n {4}# this one more often\n {2}events_big: \{\}\n$/);
+    assert.deepEqual(sw.tables.map((x) => [x.table, x.now.value, x.after.value]), [["public.customers", "off", "poll 15m"], ["public.orders", "poll 5m", "poll 15m"], ["public.events_big", "off", "poll 15m"]]);
+    // TO OFF: a big table is no question (no poll scans it), and nothing is written on its entry
+    const off = setAll(edit(text.replace("sync: off ", "sync: poll 1h ")), db, { sync: OFF, switchOwn: false, big: [] });
+    assert.deepEqual(off.tables.map((x) => [x.table, x.big, x.after.value]), [["public.customers", false, "off"], ["public.events_big", false, "off"]]);
+    assert.ok(fs.readFileSync(file, "utf8").endsWith("  events_big: {}\n"));
+    // the file writes no sync: (off): written now, the tables' syncs as they were
+    const none = text.replace("sync: off   # every table\n", "");
+    assert.equal(setAll(edit(none), db, { sync: OFF, switchOwn: false, big: [] }).changed, 0);
+    assert.equal(fs.readFileSync(file, "utf8"), none.replace("tables:", "sync: off\ntables:"));
+    // refused, nothing written: Live with no checks of the database read (fail closed, issue 1219), a big table the file
+    // does not sync
+    const said = (f: () => unknown): string => { try { f(); } catch (e) { return (e as Error).message; } return "taken"; };
+    assert.equal(said(() => setAll(edit(text), db, { sync: { mode: "replication" }, switchOwn: false, big: [] })),
+      "the database can't keep tables current by logical replication, so Live can't be the sync for all tables");
+    assert.equal(said(() => setAll(edit(text), db, { sync: OFF, switchOwn: false, big: ["public.nope"] })), "big names public.nope, which the sources file does not sync");
+    assert.equal(fs.readFileSync(file, "utf8"), text);
+    // a project whose files are read-only: refused before anything is read
+    assert.match(said(() => E.sourceToEdit && (E.sourceToEdit as (f: string, r: string, read: () => unknown, env: Record<string, string>) => unknown)(folder, root, () => S.readSource(folder, root, {}), { MASON_PROJECT_READONLY: "1" })), /MASON_PROJECT_READONLY/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("mason add --sync default takes a table's own sync: off, so it follows the file's as that changes; Off on its own stays when the file's changes; refused where the file's is replication and the table cannot be (issue 1217)", async () => {
+  const E = await import("../src/cli/source-edit.ts" as string) as typeof import("../src/cli/source-edit.ts");
+  const T = await import("../src/lib/table-sync.ts" as string) as Record<string, unknown>;
+  const asked = T.parseAskedSync as ((v: unknown) => { mode: string } | { problem: string }) | undefined;
+  assert.equal(typeof asked, "function", "src/lib/table-sync.ts exports parseAskedSync: one grammar for mason add --sync and /api/pick");
+  const DEFAULT = asked!("default") as { mode: "default" };
+  assert.deepEqual(DEFAULT, { mode: "default" });
+  assert.deepEqual(asked!(" poll 1h "), { mode: "poll", every: "1h", seconds: 3600 }, "a sync: value reads as the file reads it");
+  assert.match((asked!("sometimes") as { problem: string }).problem, /: write default \(the file's, for all tables\), off, poll <interval>/, "a wrong one names default among the forms");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mason-add-default-"));
+  const folder = path.join(root, "mason");
+  fs.mkdirSync(path.join(folder, "sources"), { recursive: true });
+  const file = path.join(folder, "sources", "app.yml");
+  const db = { tables: [...CATALOG, table({ table: "audit", replicaIdentity: "n" })], database: "shop" };
+  const edit = (text: string) => { fs.writeFileSync(file, text); return E.sourceToEdit(folder, root, () => S.readSource(folder, root, {})); };
+  const followed = (name: string) => { const f = S.readSource(folder, root, {}) as Sources.SourceFile; return S.effectiveSync(f, f.tables.find((e) => e.name === name)); };
+  const text = "kind: postgres\nurl: postgres://me@localhost/shop\nsync: poll 1h   # every table\ntables:   # synced\n  customers:\n    sync: off   # not this one\n  orders:\n    columns: [id, status]   # not the payload\n    sync: poll 5m\n";
+  try {
+    // SAME AS ALL TABLES: the entry's own sync: line taken off, every other byte kept (its comment too, on a line of its
+    // own: an edit never loses one); the table follows the file's
+    const c = E.addEntry(edit(text), db, "public.customers", ["*"], null, { sync: DEFAULT, keep: true });
+    assert.equal(fs.readFileSync(file, "utf8"), text.replace("  customers:\n    sync: off   # not this one\n", "  customers: {}\n    # not this one\n"));
+    assert.deepEqual([c.sync, c.already], [{ value: "poll 1h", from: "file" }, false]);
+    const o = E.addEntry(edit(fs.readFileSync(file, "utf8")), db, "public.orders", ["*"], null, { sync: DEFAULT, keep: true });
+    assert.ok(fs.readFileSync(file, "utf8").endsWith("  orders:\n    columns: [id, status]   # not the payload\n"), fs.readFileSync(file, "utf8"));
+    assert.deepEqual([o.columns, o.sync], [["id", "status"], { value: "poll 1h", from: "file" }], "its columns kept");
+    // asked again: nothing written
+    assert.equal(E.addEntry(edit(fs.readFileSync(file, "utf8")), db, "public.orders", ["*"], null, { sync: DEFAULT, keep: true }).already, true);
+    // the file's sync: changed: the table follows it; with none written, off
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("sync: poll 1h", "sync: poll 15m"));
+    assert.deepEqual(followed("customers"), { sync: { mode: "poll", every: "15m", seconds: 900 }, from: "file" });
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("sync: poll 15m   # every table\n", ""));
+    assert.deepEqual(followed("customers"), { sync: { mode: "off" }, from: "default" });
+    // OFF PINS THE TABLE: written on its entry, it stays off whatever the file's sync: becomes
+    const pinned = E.addEntry(edit(text.replace("  customers:\n    sync: off   # not this one\n", "  customers: {}\n")), db, "public.customers", ["*"], null, { sync: { mode: "off" }, keep: true });
+    assert.deepEqual(pinned.sync, { value: "off", from: "entry" });
+    assert.match(fs.readFileSync(file, "utf8"), /\n {2}customers:\n {4}sync: off\n/);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("sync: poll 1h", "sync: poll 5m"));
+    assert.deepEqual(followed("customers"), { sync: { mode: "off" }, from: "entry" }, "off for this table, whatever the file's sync: is");
+    // A NEW TABLE with --sync default: no sync: of its own, even one a polling file would write off for its size
+    const inv = E.addEntry(edit(text), { ...db, tables: [...db.tables.filter((t) => t.table !== "invoices"), { ...invoices, rows: 22_000_000 }] }, "billing.invoices", ["*"], null, { sync: DEFAULT });
+    assert.deepEqual([inv.sync, inv.bigOff], [{ value: "poll 1h", from: "file" }, false]);
+    assert.ok(fs.readFileSync(file, "utf8").endsWith("  billing.invoices: {}\n"));
+    // UNDER A FILE WHOSE sync: IS REPLICATION, a table it cannot replicate cannot follow it: refused with the line that
+    // polls it, nothing written
+    const repl = "kind: postgres\nurl: postgres://me@localhost/shop\nsync: replication\ntables:\n  audit:\n    sync: poll 5m\n";
+    const said = (f: () => unknown): string => { try { f(); } catch (e) { return (e as Error).message; } return "taken"; };
+    assert.equal(said(() => E.addEntry(edit(repl), db, "public.audit", ["*"], null, { sync: DEFAULT, keep: true })),
+      "public.audit cannot be kept current by logical replication, the sync the sources file sets for all tables: it has REPLICA IDENTITY NOTHING, and a publication carrying it " +
+      "would make your app's own UPDATEs and DELETEs on it fail — mason add audit --sync \"poll 5m\" polls it instead");
+    assert.equal(fs.readFileSync(file, "utf8"), repl, "nothing written");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("mason tables' entry for each table is mason add's, decided in one place: its sync under the file's default, a refusal as its reason, an added one's as the file says it (issue 794)", async () => {
   const E = await import("../src/cli/source-edit.ts" as string) as typeof import("../src/cli/source-edit.ts");
   const { parse } = await import("yaml");

@@ -1,5 +1,36 @@
 The next release's notes, gathered here until its `v<version>.md` is written: a `v*.md` file is itself the release.
 
+## What changes
+
+- **The web page can put a table back on the sync set for all tables.** A table's Sync choice on the Tables page now
+  starts with "Same as all tables", which says what that sync is now. Choose it to make the table follow the sync at
+  the top of your sources file again. The other choices set the table on its own. A table set to Off on its own stays
+  off when the sync for all tables changes. If the sync for all tables is Live and a table can't be kept Live, "Same as
+  all tables" is greyed out with the reason.
+- **The Tables list says where each table's sync comes from**, under its sync: "all tables" or "this table only".
+- **`mason add <table> --sync default` does the same from the command line.** It takes the table's own `sync:` line
+  off its entry, so the table follows the file's `sync:`. If that changes how the table syncs, its synced data is kept
+  and caught up by one poll, as with any change of `sync:`.
+- **The web page can set the sync of every table at once.** The Tables page has a "Sync for all tables" line over the
+  Added list. It sets the `sync:` at the top of your sources file to Off or a poll. Tables with a sync of their own
+  keep it, unless you tick the box to switch them too. Before it saves, the page lists every table whose sync changes,
+  with its size. Mason reads each of those tables once right away, which scans the whole table on your database. A
+  table of more than 1,000,000 rows keeps the sync it has unless you tick it, and the page shows what each poll of it
+  would cost your database. In a project deployed read-only, the line shows the sync with no button.
+- **The "Sync for all tables" line can set every table to Live (replication).** Before it saves, the page checks every
+  added table at once, reading only your database's settings and catalog. A table that can't use Live keeps the sync it
+  has, on its own entry, and the page lists it with the reason. It also shows the SQL that fixes it, where there is
+  some. For a table missing from the publication your sources file names, that is the `ALTER PUBLICATION … ADD TABLE …`
+  line for your database's owner to run. Mason never changes a publication you name. If your database can't run Live
+  at all, such as with `wal_level` not `logical`, Live is greyed out with the reason and the fix.
+- **A table's Sync choice now refuses Live for a table Mason's database user doesn't own, when your sources file names
+  no publication.** Mason makes its own publication then, and Postgres lets only a table's owner add the table to one.
+  Before, the choice offered Live, and saving it stopped the stream for every replicated table with `must be owner of
+  table`. To use Live for such a table, create a publication as its owner and name it at the top of your sources file.
+  `mason add <table> --sync replication` refuses it the same way while Mason runs.
+- **`mason add <table> --sync` refuses a value with a space that is not a plain space**, such as a no-break space
+  pasted from a document. It also suggests `default` for a value close to it, such as `DEFAULT` or `defualt`.
+
 ## What was wrong and is now right
 
 - **On a Postgres 19 source, a query that compared a `pg_lsn` column with a value gave wrong answers.** Postgres 19
@@ -34,6 +65,16 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   again under its name is synced again whole as the new table. A dropped table is held until it is back. Neither is
   said to be current meanwhile. If your sources file names a publication that lists its tables, the new table is not
   in it. Mason says so on the table's line, with the line to run.
+- **A table that started to be synced with `sync: replication` while a transaction on it was open could lose that
+  transaction's changes for good.** This happened when the table was added with `mason add <table> --sync replication`,
+  switched to `sync: replication`, or dropped and made again under its name. It also happened when the owner of a
+  publication named in your sources file added the table to it. Postgres does not publish what a transaction wrote
+  before its table was added to the publication, even when the transaction commits later. Mason's catch-up read ran
+  while the transaction was open, so it missed those writes too. `mason status` said the table was synced and streamed
+  all the same. Now, before a table is caught up, Mason waits for every transaction that writes it to end. Then it
+  catches the table up by one poll. Meanwhile the table is not said to be current. Its line in `mason status`, in its
+  `--json` and on the web page says what it waits for. Mason checks again within 30 seconds each time, and takes no
+  lock on your tables to do it.
 - **A polled table renamed or dropped on the database failed its poll every few seconds** with the engine's error. A
   table renamed during its first sync waited at least 5 minutes after it was renamed back. Now both are held the same
   way, and their sync goes on soon after the table is back under its name.
@@ -71,6 +112,10 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   `mason status`, `mason wait` and the log name its columns and the line to add: `exclude: [<columns>]` on its entry in
   the sources file. A query of it is told the same. Any other type the source has and Mason cannot serve is handled the
   same way.
+  - This check does not slow Mason down. Adding tables, and a query on a synced table while they are added, take about
+    as long as in the last release. Many tables Mason cannot serve are found in one check, not one after another. If
+    the check itself cannot be made, a table it has not checked is not served, and its line in `mason status` says
+    why. Mason checks again by itself, soon after, until the check can be made.
 - **A query that read a `pg_catalog` or `information_schema` table together with a synced table could give wrong
   rows.** For example, `SELECT count(*) FROM orders JOIN pg_class c ON c.relname = 'orders'` counted each row twice,
   and a join on `pg_namespace` or `pg_type` found no rows. Some such queries failed instead, with an error that named an

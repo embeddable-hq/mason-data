@@ -122,6 +122,27 @@ test("every command's --help reads: the usage line, a short description, example
     ["a short description (9 lines, at most 8: the rest after the flags)"]);
 });
 
+test("every command's flags read as one column: each flag's words start where the block's others do, but where the flag is too long to end before it (a review of PR 1224: --yes one column left)", () => {
+  const off: string[] = [];
+  for (const c of COMMANDS) {
+    // the blocks of flag lines (a flag's continuation lines are deeper, and part of its block)
+    const blocks: string[][] = [[]];
+    for (const line of c.usage.split("\n")) {
+      if (/^ {2}--\S/.test(line)) blocks[blocks.length - 1]!.push(line);
+      else if (!/^ {6,}\S/.test(line)) blocks.push([]);
+    }
+    for (const b of blocks.filter((x) => x.length > 1)) {
+      // where each flag's words start: after the flag and its argument, past a run of two spaces or more
+      const at = b.map((l) => { const m = /^( {2}--\S+(?: <[^>]*>| \S+)*?)( {2,})\S/.exec(l) ?? /^( {2}--\S+(?: <\S*>)*) (\S)/.exec(l); return { line: l, flagEnd: m ? m[1]!.length : -1, start: m ? m[0].length - 1 : -1 }; });
+      const counts = new Map<number, number>();
+      for (const x of at) counts.set(x.start, (counts.get(x.start) ?? 0) + 1);
+      const column = [...counts].sort((a, b) => b[1] - a[1])[0]![0];
+      for (const x of at) if (x.start !== column && x.flagEnd + 1 < column) off.push(`mason ${c.name}: ${JSON.stringify(x.line.slice(0, 40))} starts at ${x.start}, the block at ${column}`);
+    }
+  }
+  assert.deepEqual(off, []);
+});
+
 test("every wrong command line, whatever check refused it, ends its next steps with mason <cmd> --help and carries a fix", () => {
   // the usage failures raised inside commands (wait, deploy, user, token, …) answered with next: [] and no fix
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "mason-usage-"));

@@ -56,7 +56,24 @@ differ from Postgres — the engine's own rules (what is answered, what is refus
   refused one leaves them out, and the start is tried again without them. The reason is said in a person's words
   (`leftOutReason`: the columns of a type the catalog lacks, and the `exclude:` to write), never the engine's name. Only
   a refused statement of no table fails the start. Why: one `oid8` column from Postgres 19 failed every statement of
-  every session. DETECTOR: `tests/postgres-api/catalog.test.ts` "issue 1197".
+  every session. DETECTOR: `tests/postgres-api/catalog.test.ts` "issue 1197". **Every table refused is found in ONE
+  pass** (catalog-worker.ts `init`, issue 1206): the DDL runs in one transaction, a savepoint a statement. A pass that
+  left a table out stops at the tables' last statement (the roles' grants are made from the next try's schema: a grant
+  on a table left out failed the start) and is rolled back, and the next try boots afresh. So a start that leaves tables
+  out boots twice, never once a table. Never on the same instance: the pass rolled back took OIDs, and a start of the
+  tables served gives each the OIDs a fresh boot of them gives, which a driver caches. Why: a boot each, ~2 s, and a
+  session's first statement waited for all of them. **A check of the tables (`PgCatalog.probe`) starts nothing where the
+  catalog's own facts decide it** (`catalogVerdict`). The facts are its types, the ones a btree key takes, the
+  collatable ones and the collations. They ship as `catalog-facts.ts`, held to `FACTS_SQL`'s answer by a test, so a new
+  PGlite fails until `UPDATE_FIXTURE=1` writes them again. It also reads the types the catalog said it lacks: a plain
+  name of its build that `to_regtype` found missing, never citext or a type Mason's DDL declares. It is fail closed: a
+  table is decided held only where its rules prove what a start would do, and anything they do not cover is a start.
+  That includes an extension's type its DDL may not create, a key or a foreign key under a collation of its own, and a
+  name Postgres reserves, cuts at 63 bytes or gives its own objects. A new kind of statement or clause in
+  `catalogDdlOwned` is a start until its rule is written (`covered`). Why: a start at each change of the tables, and 10
+  tables added took 29 s against 5 s. DETECTOR: `tests/postgres-api/catalog.test.ts` "issue 1206" and "PR 1221": some
+  200 shapes, each decision held to the catalog's own answer (the review of PR 1221 found 24 the first rules called
+  held where a start refused). A new shape a check may meet goes in `verdictShapes`.
 - **The password is a user's or a token's** (`authenticate`; `listenerLogins`,
   src/duck/users.ts): a `mason user`'s password (`mason_<id>_<mac>`, the MAC over its NAME and id keyed by the API key,
   so the startup packet's user name must be the user's and every statement is attributed), or a token minted from the
