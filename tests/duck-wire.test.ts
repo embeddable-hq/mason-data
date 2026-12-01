@@ -9983,3 +9983,26 @@ test("issue 1008, the seventh review of PR 1100: a one-row item's ON that holds 
     ]);
   } finally { await c.end(); }
 });
+
+test("issue 1008, the eighth review of PR 1100: a table's whole row read through a column alias list that renames its columns is refused", async () => {
+  const c = await client();
+  try {
+    const x = "FROM (VALUES (1), (9), (99)) x(n)";
+    assert.deepEqual(await unlike(c, [
+      // (an alias list that keeps every name is answered as before)
+      [`SELECT x.n, bb::text ${x} LEFT JOIN nx_b AS bb(id, a_id) ON bb.a_id = x.n ORDER BY 1`, "ordered"],
+      [`SELECT x.n, row_to_json(bb) ${x} LEFT JOIN nx_b AS bb(id) ON bb.a_id = x.n ORDER BY 1`, "ordered"],
+    ]), []);
+    const renamed = [
+      `SELECT x.n, bb::text ${x} LEFT JOIN nx_b AS bb(a_id, id) ON bb.a_id = x.n ORDER BY 1`,
+      `SELECT x.n, row_to_json(bb) ${x} LEFT JOIN nx_b AS bb(a_id, id) ON bb.a_id = x.n ORDER BY 1`,
+      `SELECT x.n, json_agg(bb) ${x} LEFT JOIN nx_b AS bb(a_id, id) ON bb.a_id = x.n GROUP BY x.n ORDER BY 1`,
+      // (a list that renames only some columns)
+      `SELECT x.n, bb::text ${x} LEFT JOIN nx_b AS bb(k) ON bb.a_id = x.n ORDER BY 1`,
+      `SELECT x.n, row_to_json(bb) ${x} LEFT JOIN nx_b AS bb(id, k) ON bb.k = x.n AND bb.note IS NOT NULL ORDER BY 1`,
+      // (and with no outer join: the row read its columns by the table's names)
+      "SELECT bb::text FROM nx_b AS bb(a_id, id) ORDER BY 1",
+    ];
+    for (const sql of renamed) await assert.rejects(answer(c, sql), (e: pg.DatabaseError) => e.code === "0A000" && /Mason gap row-value/.test(e.detail ?? ""), sql);
+  } finally { await c.end(); }
+});

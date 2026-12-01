@@ -1177,6 +1177,7 @@ class Rewriter {
     const alias = String(bodyOf(fields[0]!).sval);
     const table = this.rowTypes.get(t.type);
     if (table !== undefined) {
+      this.refuseRenamedRow(t, table, alias);
       // (a plain numeric's hidden scale column, where its copy holds one: `scaleOf`)
       const source = this.userTypes.get(t.type)?.replace(/^rowtype:/, "") ?? null;
       return table.map((c) => {
@@ -1199,6 +1200,18 @@ class Rewriter {
       const typed = this.typed(val);
       return { name: names.shown[i]!, value: this.typedRef([alias, names.read[i]!], typed?.type ?? TEXT, typed?.typmod ?? -1, typed?.collation ?? 0), type: typed?.type ?? null };
     });
+  }
+
+  /** a table's whole row read through a column alias list that renames a column (`b AS bb(a_id, id)`) is refused:
+   *  its columns are read by the table's names, which the list gives to other columns, so `bb::text` read `a_id` as
+   *  `id`, and an outer join's presence check read the wrong column (the eighth review of PR 1100) */
+  private refuseRenamedRow(t: Typed, table: ReadonlyArray<{ name: string; attno?: number }>, alias: string): void {
+    const names = t.rowAliases;
+    if (names === undefined) return;
+    const columns = [...table].sort((a, b) => (a.attno ?? 0) - (b.attno ?? 0));
+    if (names.every((x, i) => columns[i]?.name === x)) return;
+    throw new Unrewritable(`the whole row of ${alias}, a table whose columns a column alias list renames, is not supported by Mason`,
+      `name its columns instead, or read the table without the column alias list`, "row-value");
   }
 
   /**
@@ -1246,6 +1259,7 @@ class Rewriter {
     const inKey = (relid: number | undefined, attno: number | undefined): boolean => relid !== undefined && attno !== undefined && this.rowKeys.get(relid)?.has(attno) === true;
     const table = this.rowTypes.get(t.type);
     if (table !== undefined) {
+      this.refuseRenamedRow(t, table, alias);
       const c = table.find((x) => inKey(t.rowOf, x.attno));
       if (c === undefined) return refuse("its table has no primary key");
       return this.typedRef([alias, c.name], c.type, c.typmod, c.collation);

@@ -416,7 +416,10 @@ paths:
   row is kept unmatched beside the other side's NULLs, which the ON read again would call absent (the fourth review). A row nothing tells is refused, `null-extended-row`. A whole row's column names have
   one reader, Postgres's (`Typed.rowColumns`: a WITH query's column list, a name held twice renamed in each place by
   `itemTwins`). An item's renamed columns are its own query's (`QueryOutputs.twins`), never its name's across the
-  statement: by name, another query's item of the same name took its alias list. Why: the row was written from its
+  statement: by name, another query's item of the same name took its alias list. A table's whole row read through a
+  column alias list that renames a column (`b AS bb(a_id, id)`, `Typed.rowAliases`) is refused, `row-value`, wherever
+  it is read (the owner's decision on the eighth review): its columns and its key were read by the table's names, which
+  the list gives to other columns, so a matched row whose renamed `id` was NULL read as unmatched. Why: the row was written from its
   columns, so an unmatched row read `(,)` and `{"id":null}` where Postgres reads NULL. `tests/duck-wire.test.ts` "issue
   1008", the oracle's `issue 1008:`.
 - **A result's names, types and typmods are Postgres's**, from the analysis, and a numeric Postgres computes exactly is

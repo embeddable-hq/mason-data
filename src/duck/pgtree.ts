@@ -162,6 +162,10 @@ export interface Typed {
   /** a whole-row VAR (varattno 0) of a TABLE of its query's FROM: the table's catalog OID. Absent for any other node,
    *  and for the whole row of a subquery, a CTE, a function or a VALUES list */
   rowOf?: number;
+  /** a whole-row VAR of a TABLE read through a column alias list (`b AS bb(a_id, id)`): the list's names, in order.
+   *  The row's columns are then read by other names than the table's, so src/duck/rewrite.ts refuses the row where a
+   *  name differs (`rowFields`, `rowPresence`; the eighth review of PR 1100). Absent for anything else */
+  rowAliases?: string[];
   /** a whole-row VAR of a subquery or a WITH query: its columns' names, in order. `shown` are Postgres's own (a WITH
    *  query's column list, an output's name or the name Postgres made up for it), what its json writes; `read` are the
    *  names the engine reads them by, a name held twice in any case renamed in each place (`QueryOutputs.twins`). The ONE
@@ -563,6 +567,8 @@ function typedOf(v: TreeNode, t: { type: number; typmod: number }, rtables: Tree
   if (v._node === "VAR" && nulledVar(v)) typed.nulled = true;
   const rowOf = v._node === "VAR" ? wholeRowRelation(v, rtables) : null;
   if (rowOf !== null) typed.rowOf = rowOf;
+  const rowAliases = rowOf !== null ? wholeRowAliases(v, rtables) : null;
+  if (rowAliases !== null) typed.rowAliases = rowAliases;
   const rowColumns = v._node === "VAR" ? wholeRowColumns(v, rtables, infix) : null;
   if (rowColumns !== null) typed.rowColumns = rowColumns;
   if (v._node === "FUNCEXPR" && v.funcretset === "true") typed.retset = true;
@@ -850,6 +856,15 @@ function wholeRowRelation(v: TreeNode, rtables: TreeNode[][]): number | null {
   const rte = varno === null ? undefined : rtables[rtables.length - 1 - up]?.[varno - 1];
   const relid = rte === undefined ? null : num(rte.relid ?? null);
   return rte === undefined || attno !== 0 || num(rte.rtekind ?? null) !== RTE_RELATION || relid === null || relid === 0 ? null : relid;
+}
+/** Typed.rowAliases */
+function wholeRowAliases(v: TreeNode, rtables: TreeNode[][]): string[] | null {
+  const up = num(v.varlevelsup ?? null) ?? 0, varno = num(v.varno ?? null);
+  const rte = varno === null ? undefined : rtables[rtables.length - 1 - up]?.[varno - 1];
+  const alias = rte?.alias;
+  if (!isNode(alias ?? null)) return null;
+  const names = strings((alias as TreeNode).colnames);
+  return names.length > 0 ? names : null;
 }
 /** Typed.rowColumns */
 function wholeRowColumns(v: TreeNode, rtables: TreeNode[][], infix: string): { shown: string[]; read: string[] } | null {
