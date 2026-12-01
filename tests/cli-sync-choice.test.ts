@@ -25,7 +25,7 @@ const table = (o: Partial<SourceTable> & { table: string }): SourceTable => ({
   source: `public.${o.table}`, schema: "public", key: ["id"], rows: 3, bytes: 8192, comment: null,
   columns: [col("id", "bigint"), col("name")], foreignKeys: [], ...o,
 });
-const TABLES = [table({ table: "orders" }), table({ table: "events", rows: 40_000_000 }), table({ table: "logs", key: [], columns: [{ ...col("id", "bigint"), notNull: true }, col("name")], uniqueKeys: [{ name: "logs_id_key", columns: ["id"], constraint: true, nullsNotDistinct: false }] }), table({ table: "audit", replicaIdentity: "n" }),
+const TABLES = [table({ table: "orders", oid: 16384 }), table({ table: "events", rows: 40_000_000 }), table({ table: "logs", key: [], columns: [{ ...col("id", "bigint"), notNull: true }, col("name")], uniqueKeys: [{ name: "logs_id_key", columns: ["id"], constraint: true, nullsNotDistinct: false }] }), table({ table: "audit", replicaIdentity: "n" }),
   table({ table: "orders2", columns: [col("id", "bigint"), col("status"), col("amount", "numeric")] })];
 
 // ------------------------------------------------------------------ the database's checks, over a fake connection
@@ -34,11 +34,16 @@ const TABLES = [table({ table: "orders" }), table({ table: "events", rows: 40_00
 const FACTS = { version: 160004, version_text: "16.4", standby: false, user: "mason_reader", wal_level: "logical", slot_wal_keep_mb: 4096,
   max_slots: 10, slots_used: 2, max_senders: 10, senders_used: 2, superuser: false, replication: true, rds: null, cloud_sql: false,
   hot_standby_feedback: true, idle_in_transaction_ms: 0, statement_timeout_ms: 0 };
-/** A connection that answers the checks' statements and records each one sent (every statement, as text). */
-function fakePg(facts: Record<string, unknown>, slot: string[] | null = null): { pg: PgConnection; sent: string[] } {
+/** A connection that answers the checks' statements and records each one sent (every statement, as text). `owns`:
+ *  whether Mason's database user owns each table it is asked about, by oid (each one it asks, by default). */
+function fakePg(facts: Record<string, unknown>, slot: string[] | null = null, owns: ((oid: number) => boolean | undefined) = () => true): { pg: PgConnection; sent: string[] } {
   const sent: string[] = [];
   const pg = { query: async (sql: string) => {
     sent.push(sql);
+    if (sql.includes("relowner")) {
+      const oids = [...(/c\.oid IN \(([\d, ]+)\)/.exec(sql)?.[1] ?? "").matchAll(/\d+/g)].map((m) => Number(m[0]));
+      return { rows: [[JSON.stringify(oids.flatMap((o) => owns(o) === undefined ? [] : [[o, owns(o)]]))]] };
+    }
     if (sql.includes("json_build_object")) return { rows: [[JSON.stringify({ ...FACTS, ...facts })]] };
     if (sql.includes("pg_stat_wal")) return { rows: [["1000000", "100"]] };
     if (sql.includes("pg_replication_slots")) return { rows: slot ? [slot] : [] };
@@ -101,7 +106,8 @@ test("Live's checks: no WAL cap is a warning, never a refusal; the slot this run
 
 test("Live's checks read settings and the catalog alone: never a row of the table, and nothing written", async () => {
   const { sent } = await live({});
-  assert.ok(sent.length >= 2 && sent.length <= 3, sent.join("\n"));
+  // the settings, the WAL rate, the slot, and who owns the table (Mason's own publication needs its owner: issue 1219)
+  assert.ok(sent.length >= 3 && sent.length <= 4, sent.join("\n"));
   for (const sql of sent) {
     assert.match(sql.trim(), /^SELECT /, "a read");
     for (const m of sql.matchAll(/\bFROM\s+(?!now\(\))([a-z_."]+)/gi)) assert.match(m[1]!, /^pg_/, `reads ${m[1]}: only the catalog and the statistics views`);
@@ -122,14 +128,14 @@ test("Live's checks as the run reads them: their limit SET LOCAL in one read-onl
     return { pg, sent: f.sent };
   };
   const ok = wrapped(null);
-  const checks = await choice.boundedLiveChecks!(ok.pg, TABLES[0]!, { repl: OWN, streaming: false, columns: ["id", "name"], shown: "mason/sources/app.yml" }, () => undefined);
-  assert.deepEqual(refusedNames(checks), []);
+  const checks = await choice.boundedLiveChecks!(ok.pg, [{ table: TABLES[0]!, columns: ["id", "name"] }], { repl: OWN, streaming: false, shown: "mason/sources/app.yml" }, () => undefined);
+  assert.deepEqual(refusedNames(choice.liveOf!(checks, "public.orders")), []);
   assert.deepEqual([ok.sent.slice(0, 2), ok.sent.at(-1)], [["BEGIN READ ONLY", `SET LOCAL statement_timeout = ${choice.LIVE_CHECKS_TIMEOUT_MS}`], "COMMIT"], ok.sent.join("\n"));
   assert.ok(!ok.sent.some((s) => /^SET (?!LOCAL)/i.test(s)), "no session SET");
 
   // a check that times out: the transaction rolled back, the error the caller's (src/cli/dev.ts says it as a refused check)
   const slow = wrapped(/pg_replication_slots/);
-  await assert.rejects(choice.boundedLiveChecks!(slow.pg, TABLES[0]!, { repl: OWN, streaming: false, columns: ["id", "name"], shown: "mason/sources/app.yml" }, () => undefined),
+  await assert.rejects(choice.boundedLiveChecks!(slow.pg, [{ table: TABLES[0]!, columns: ["id", "name"] }], { repl: OWN, streaming: false, shown: "mason/sources/app.yml" }, () => undefined),
     /statement timeout/);
   assert.equal(slow.sent.at(-1), "ROLLBACK", slow.sent.join("\n"));
   assert.ok(!slow.sent.includes("COMMIT"));
@@ -161,6 +167,8 @@ const readFile = () => { const r = readSource(folder, path.join(root, "app"), {}
 // the database's checks as the run would read them (src/cli/dev.ts liveChecks): what a test says, each call counted, and
 // how many run at once
 let databaseChecks: LiveCheck[] = [{ name: "wal_level", state: "ok", detail: "logical" }];
+// each table's own checks against the publication, as the run would read them (none: it passes)
+const tableChecks = new Map<string, LiveCheck[]>();
 let checking = 0, mostAtOnce = 0, checked = 0;
 // the columns each check of the database was asked to hold a named publication to, in order
 const checkedColumns: Array<readonly string[] | undefined> = [];
@@ -174,12 +182,12 @@ const ctx = {
   listener: { openSessions: () => ({ open: 0, byClient: [] }) },
   logs: { capacity: 1, recent: () => [] },
   duck: { copies: () => [], file: path.join(root, "duck.db"), stream: async () => null, disk: () => ({ path: root, freeBytes: null, projectedBytes: null }), requests: { days: 7 }, restarts: () => [] },
-  liveChecks: async (_t: SourceTable, columns?: readonly string[]) => {
-    checkedColumns.push(columns);
+  liveChecks: async (asked: ReadonlyArray<{ table: SourceTable; columns: readonly string[] }>) => {
+    for (const a of asked) checkedColumns.push(a.columns);
     checking++; checked++; mostAtOnce = Math.max(mostAtOnce, checking);
     await new Promise((r) => setTimeout(r, 20));
     checking--;
-    return databaseChecks;
+    return { database: databaseChecks, tables: new Map(asked.map((a) => [a.table.source, tableChecks.get(a.table.source) ?? []])) };
   },
 } as unknown as RunContext;
 const server = createRunServer(ctx);
@@ -464,4 +472,147 @@ test("read-only: a page under MASON_UI_READ_ONLY=1 may read the choice, never sa
     ctx.pageReadOnlyAllow = ["tables"];
     assert.equal((await save("public.orders", "poll 5m")).status, 200);
   } finally { ctx.pageReadOnly = false; ctx.pageReadOnlyAllow = []; fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
+// ------------------------------------------------------------------ Live for all tables (issue 1219)
+
+const OWNED = TABLES.map((t, i) => ({ ...t, oid: 16384 + i }));
+const asks = (tables: SourceTable[]) => tables.map((t) => ({ table: t, columns: t.columns.map((c) => c.name) }));
+
+test("Live's checks of many tables in ONE pass: the settings and the slot read once, who owns every table in one statement; a table Mason's database user doesn't own refused in the page's words, one it can't find refused (fail closed) (issue 1219)", async () => {
+  assert.equal(typeof choice.sourceLiveVerdict, "function", "src/cli/sync-choice.ts exports sourceLiveVerdict");
+  const notOwned = OWNED[4]!.oid;
+  const f = fakePg({}, null, (oid) => oid === notOwned ? false : oid === OWNED[1]!.oid ? undefined : true);
+  const v = await choice.sourceLiveVerdict!(f.pg, asks(OWNED), { repl: OWN, streaming: false, shown: "mason/sources/app.yml" });
+  assert.deepEqual(refusedNames(v.database), []);
+  assert.equal(f.sent.length, 4, `the settings, the WAL rate, the slot, the owners: no statement a table\n${f.sent.join("\n")}`);
+  assert.equal(f.sent.filter((s) => s.includes("relowner")).length, 1);
+  assert.match(f.sent.at(-1)!, /c\.oid IN \(16384, 16385, 16386, 16387, 16388\)/);
+  for (const sql of f.sent) {
+    assert.match(sql.trim(), /^SELECT /, "a read");
+    for (const m of sql.matchAll(/\bFROM\s+(?!now\(\))([a-z_."]+)/gi)) assert.match(m[1]!, /^pg_/, `reads ${m[1]}: only the catalog and the statistics views`);
+  }
+  const state = (t: SourceTable) => v.tables.get(t.source)!.map((c) => [c.name, c.state]);
+  assert.deepEqual(state(OWNED[0]!), [["publication", "ok"]]);
+  assert.equal(v.tables.get("public.orders")![0]!.detail, "mason_app_app, Mason's own: Mason adds orders to it");
+  const mine = v.tables.get("public.orders2")!;
+  assert.deepEqual(mine.map((c) => [c.name, c.state, c.detail]), [["publication", "refused",
+    "Mason's database user doesn't own this table, so Mason can't add it to its own publication. Create a publication as the table's owner, then name it at the top of the sources file."]]);
+  assert.deepEqual(state(OWNED[1]!), [["publication", "refused"]], "a table it could not find by its oid: could not tell, so refused");
+  // the Sync choice of one table reads the same check: Live refused there too
+  const one = await choice.sourceLiveChecks!(fakePg({}, null, () => false).pg, OWNED[0]!, { repl: OWN, streaming: false, columns: ["id", "name"], shown: "mason/sources/app.yml" });
+  assert.deepEqual(refusedNames(one), ["publication"]);
+  assert.equal(one.at(-1)!.detail, choice.NOT_OWNER_WORDS);
+});
+
+test("Live's checks of many tables under a NAMED publication in one pass: the publication read once for every table; a table it lacks refused with the ALTER PUBLICATION line for its owner, one it carries passes; a publication that does not exist refuses the database's checks (issue 1219)", async () => {
+  const named = { slot: "mason_app_app", publication: "app_pub", owned: false };
+  const answer = (publication: unknown) => JSON.stringify({ version: 160004, publication, others: ["other_pub"], tables: [
+    { t: "public.orders", columns: ["id", "name"], in_publication: true, published: null, row_filter: null },
+    { t: "public.orders2", columns: ["id", "status", "amount"], in_publication: false, published: null, row_filter: null }] });
+  const over = (publication: unknown) => {
+    const f = fakePg({});
+    const query = f.pg.query.bind(f.pg);
+    const pg = { query: async (sql: string) => {
+      if (sql.includes("pg_publication_tables")) { f.sent.push(sql); return { rows: [[answer(publication)]] }; }
+      if (sql === "SELECT current_setting('server_version_num')") { f.sent.push(sql); return { rows: [["160004"]] }; }
+      return query(sql);
+    } } as unknown as PgConnection;
+    return { pg, sent: f.sent };
+  };
+  const f = over({ all_tables: false, publish: ["insert", "update", "delete", "truncate"] });
+  const v = await choice.sourceLiveVerdict!(f.pg, asks([OWNED[0]!, OWNED[4]!]), { repl: named, streaming: false, shown: "mason/sources/app.yml" });
+  assert.equal(f.sent.filter((s) => s.includes("pg_publication_tables")).length, 1, "the publication read once for both tables");
+  assert.ok(!f.sent.some((s) => s.includes("relowner")), "a named publication is its owner's: who owns the tables is not asked");
+  assert.deepEqual(v.tables.get("public.orders")!.map((c) => [c.state, c.detail]), [["ok", "app_pub carries orders"]]);
+  const lacking = v.tables.get("public.orders2")!;
+  assert.deepEqual(lacking.map((c) => [c.name, c.state]), [["publication", "refused"]]);
+  assert.equal(lacking[0]!.sql, "ALTER PUBLICATION app_pub ADD TABLE public.orders2;", "Mason never alters it: its owner runs this");
+  // none such: every table's refusal, among the database's own
+  const gone = await choice.sourceLiveVerdict!(over(null).pg, asks([OWNED[0]!]), { repl: named, streaming: false, shown: "mason/sources/app.yml" });
+  assert.deepEqual(refusedNames(gone.database), ["publication"]);
+  assert.match(gone.database.at(-1)!.detail, /^publication app_pub: Found: no publication named app_pub/);
+  assert.equal(gone.tables.size, 0);
+});
+
+test("Live for all tables over HTTP (issue 1219): every added table's checks read in ONE call; a table a named publication lacks keeps its sync on its own entry and is listed with the ALTER PUBLICATION line, as is one with no key or REPLICA IDENTITY NOTHING; POST writes sync: replication at the top and their entries alone", async () => {
+  const lacks = { name: "publication", state: "refused" as const, detail: "publication app_pub: public.events is not published", sql: "ALTER PUBLICATION app_pub ADD TABLE public.events;" };
+  try {
+    tableChecks.set("public.orders", [{ name: "publication", state: "ok", detail: "app_pub carries orders" }]);
+    tableChecks.set("public.events", [lacks]);
+    databaseChecks = [{ name: "wal_level", state: "ok", detail: "logical" }, { name: "WAL cap", state: "warn", detail: "max_slot_wal_keep_size is unlimited" }];
+    const before = checked;
+    checkedColumns.length = 0;
+    const plan = await call("GET", "/api/sync-all?sync=replication");
+    assert.equal(plan.status, 200, plan.text);
+    assert.equal(checked, before + 1, "one read of the checks for every table");
+    assert.deepEqual(checkedColumns, [["id", "name"], ["id", "name"], ["id", "name"], ["id", "name"]], "each added table, with the columns its entry syncs");
+    const p = JSON.parse(plan.text);
+    assert.deepEqual(p.tables.map((x: { table: string; kept: boolean; after: { value: string; from: string }; cannotLive: Array<{ name: string }> | null }) => [x.table, x.kept, x.after.value, x.after.from, x.cannotLive?.map((c) => c.name) ?? null]), [
+      ["public.orders", false, "replication", "file", null],
+      ["public.events", true, "off", "entry", ["publication"]],
+      ["public.logs", true, "off", "entry", ["primary key"]],
+      ["public.audit", true, "off", "entry", ["replica identity"]],
+    ]);
+    assert.deepEqual(p.tables[1].cannotLive, [lacks], "the line for the database's owner to run, as the check says it");
+    assert.equal(p.changed, 1);
+    assert.equal(p.tables[0].firstPoll.rows, 3, "a table switched to Live is caught up by one read: its size said before saving");
+    assert.deepEqual(p.live.map((c: LiveCheck) => [c.name, c.state]), [["wal_level", "ok"], ["WAL cap", "warn"]]);
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), FILE_TEXT, "a GET writes nothing");
+    // saved: read again, and the tables that can't use Live keep their sync, written on their own entries
+    const saved = await call("POST", "/api/sync-all", { body: { sync: "replication", switchOwn: false, big: [] } });
+    assert.equal(saved.status, 200, saved.text);
+    assert.equal(checked, before + 2, "read again at the save");
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), FILE_TEXT.replace("tables:\n", "sync: replication\ntables:\n").replace("  events: {}\n", "  events:\n    sync: off\n")
+      .replace("    key: [id]\n", "    key: [id]\n    sync: off\n").replace("  audit: {}\n", "  audit:\n    sync: off\n"));
+    assert.deepEqual(JSON.parse(saved.text).state.source.sync, { default: "replication", written: true, own: 3 });
+  } finally { tableChecks.clear(); databaseChecks = [{ name: "wal_level", state: "ok", detail: "logical" }]; fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
+test("Live for all tables with no publication named: a table Mason's database user doesn't own is refused Live before saving, with the reason, and keeps its sync (issue 1219)", async () => {
+  const notOwner = { name: "publication", state: "refused" as const, detail: "Mason's database user doesn't own this table, so Mason can't add it to its own publication. Create a publication as the table's owner, then name it at the top of the sources file." };
+  const text = FILE_TEXT.replace("  logs:\n    key: [id]\n", "").replace("  audit: {}\n", "");
+  try {
+    fs.writeFileSync(sourceFile, text);
+    tableChecks.set("public.events", [notOwner]);
+    const p = JSON.parse((await call("GET", "/api/sync-all?sync=replication")).text);
+    assert.deepEqual(p.tables.map((x: { table: string; kept: boolean; cannotLive: LiveCheck[] | null }) => [x.table, x.kept, x.cannotLive]),
+      [["public.orders", false, null], ["public.events", true, [notOwner]]]);
+    assert.equal((await call("POST", "/api/sync-all", { body: { sync: "replication" } })).status, 200);
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), text.replace("tables:\n", "sync: replication\ntables:\n").replace("  events: {}\n", "  events:\n    sync: off\n"));
+  } finally { tableChecks.clear(); fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
+test("Live for all tables refused by one of the database's own checks: the choices say Live can't be chosen and why; what it would do and its save refused with the reasons and the fix, nothing written — but a file already Live that switches no table is no refusal (issue 1219)", async () => {
+  const role = { name: "replication role", state: "refused" as const, detail: "mason_reader may not open a replication connection", sql: "ALTER ROLE mason_reader WITH REPLICATION;" };
+  try {
+    databaseChecks = [{ name: "wal_level", state: "ok", detail: "logical" }, role];
+    const choices = JSON.parse((await call("GET", "/api/sync-all")).text);
+    assert.deepEqual(choices.live, { allowed: false, checks: databaseChecks });
+    for (const r of [await call("GET", "/api/sync-all?sync=replication"), await call("POST", "/api/sync-all", { body: { sync: "replication" } })]) {
+      assert.equal(r.status, 409, r.text);
+      const f = JSON.parse(r.text).failure;
+      assert.equal(f.message, "the database can't keep tables current by logical replication, so Live can't be the sync for all tables");
+      assert.equal(f.why, "replication role: mason_reader may not open a replication connection (ALTER ROLE mason_reader WITH REPLICATION;)");
+      assert.match(f.fix, /^fix the database as said, then choose Live again; or choose Off or a poll for all tables/);
+    }
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), FILE_TEXT, "nothing written");
+    // already Live for all tables: nothing switches, so nothing is refused (the dialog's Review of the current choice)
+    const live = FILE_TEXT.replace("tables:\n", "sync: replication\ntables:\n").replace("    key: [id]\n", "    key: [id]\n    sync: off\n").replace("  audit: {}\n", "  audit:\n    sync: off\n");
+    fs.writeFileSync(sourceFile, live);
+    const same = await call("GET", "/api/sync-all?sync=replication");
+    assert.equal(same.status, 200, same.text);
+    assert.deepEqual([JSON.parse(same.text).changed, JSON.parse(same.text).tables], [0, []]);
+    assert.equal(JSON.parse((await call("GET", "/api/sync-all")).text).now.value, "replication");
+  } finally { databaseChecks = [{ name: "wal_level", state: "ok", detail: "logical" }]; fs.writeFileSync(sourceFile, FILE_TEXT); }
+});
+
+test("Live for all tables in a run that cannot read the database's checks: refused, fail closed (issue 1219)", async () => {
+  const hook = ctx.liveChecks;
+  delete ctx.liveChecks;
+  try {
+    assert.equal(JSON.parse((await call("GET", "/api/sync-all")).text).live.allowed, false);
+    assert.equal((await call("POST", "/api/sync-all", { body: { sync: "replication" } })).status, 409);
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), FILE_TEXT);
+  } finally { ctx.liveChecks = hook!; }
 });

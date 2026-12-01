@@ -11,11 +11,13 @@
  *   NOTHING: `unreplicableReason`, `mason add`'s refusal) and the database's — `readinessChecks`, the checks `mason
  *   start` holds a replicating sources file to (wal_level, the role, a free slot and WAL sender, a standby on 16+ with
  *   hot_standby_feedback, the WAL cap) — and the table in the publication Mason reads (`namedPublicationVerdict`, the
- *   run's own check of a named one). ONE reader of each: nothing here re-words or re-decides a check.
+ *   run's own check of a named one; under Mason's own, whether Mason's database user owns the table: issue 1219). ONE
+ *   reader of each: nothing here re-words or re-decides a check.
  *
- * READ-ONLY AND ON DEMAND: settings, the catalog and the statistics views — never a row of the table — over ONE
- * connection, closed when they are read (`sourceLiveChecks` is given it). Never part of `/api/state`, which the page
- * polls: read when the choice opens, and again at save (`/api/pick` refuses what fails then).
+ * READ-ONLY AND ON DEMAND: settings, the catalog and the statistics views — never a row of a table — over ONE
+ * connection, closed when they are read (`sourceLiveVerdict` is given it), for one table or for every added table in
+ * the same statements (the Sync for all tables, `/api/sync-all`: issue 1219). Never part of `/api/state`, which the
+ * page polls: read when the choice opens, and again at save (`/api/pick` and `/api/sync-all` refuse what fails then).
  */
 import type { PgConnection } from "../cdc/pg-wire.ts";
 import type { SourceTable } from "./preflight.ts";
@@ -75,39 +77,108 @@ export function tableLiveChecks(t: Pick<SourceTable, "key" | "replicaIdentity">)
 }
 const REPLICA_IDENTITY: Record<string, string> = { d: "DEFAULT (its primary key)", f: "FULL", i: "an index", n: "NOTHING" };
 
+/** One table whose logical replication is checked, and the columns its entry syncs — at a save, the entry the edit WILL
+ *  write — which a named publication must carry, and no more. */
+export interface LiveAsk { table: SourceTable; columns: readonly string[] }
+
 /**
- * THE CHECKS AS THE RUN READS THEM: `sourceLiveChecks` with each statement held to `LIVE_CHECKS_TIMEOUT_MS`, the limit
+ * THE DATABASE'S CHECKS OF LOGICAL REPLICATION FOR SOME TABLES, read in ONE pass over one connection (issue 1219: the
+ * Sync for all tables checks every added table at once). `database` is the database's own: `readinessChecks` (wal_level,
+ * the role, a free slot and WAL sender, a standby, the WAL cap) and a named publication that cannot be read at all.
+ * `tables`, keyed `schema.table`, is each table's against the publication Mason reads: a named one's gaps, or whether
+ * Mason's database user owns it, which Mason's own publication needs. A table's own checks (its key, its replica
+ * identity) are the catalog's: `tableLiveChecks`.
+ */
+export interface LiveVerdict { database: LiveCheck[]; tables: Map<string, LiveCheck[]> }
+
+/** `streaming`: this run reads the slot now, so its reader and its WAL sender are this run's own, never "another reader"
+ *  (`ownReaderFreed`). `shown`: the sources file as messages name it. */
+interface LiveOptions { repl: ProjectReplication; streaming: boolean; shown: string }
+
+/** What the page says of a table Mason's database user doesn't own, under Mason's own publication (issue 1219): Postgres
+ *  lets only a table's owner add it to a publication. */
+export const NOT_OWNER_WORDS = "Mason's database user doesn't own this table, so Mason can't add it to its own publication. " +
+  "Create a publication as the table's owner, then name it at the top of the sources file.";
+
+/**
+ * THE CHECKS AS THE RUN READS THEM: `sourceLiveVerdict` with each statement held to `LIVE_CHECKS_TIMEOUT_MS`, the limit
  * LOCAL to one read-only transaction around them (`withLocalSettings`), never a session SET. A session SET stayed on a
  * pooler's server connection in transaction mode, and the application's next clients ran under it (issue 930). The
  * caller closes the connection after.
  */
-export function boundedLiveChecks(pg: PgConnection, t: SourceTable, o: Parameters<typeof sourceLiveChecks>[2], log: (m: string) => void): Promise<LiveCheck[]> {
+export function boundedLiveChecks(pg: PgConnection, asked: readonly LiveAsk[], o: LiveOptions, log: (m: string) => void): Promise<LiveVerdict> {
   return withLocalSettings({ query: (sql) => pg.query(sql), settings: [["statement_timeout", LIVE_CHECKS_TIMEOUT_MS]],
-    work: () => sourceLiveChecks(pg, t, o), answers: () => !pg.closed, log });
+    work: () => sourceLiveVerdict(pg, asked, o), answers: () => !pg.closed, log });
 }
 
 /**
- * THE DATABASE'S CHECKS FOR ONE TABLE, over the connection given (read-only: settings, the catalog, the statistics
- * views). `streaming`: this run reads the slot now, so its reader and its WAL sender are this run's own, never "another
- * reader" (`ownReaderFreed`). `columns`: the columns the table's entry syncs — at a save, the entry the edit WILL write —
- * which a named publication must carry, and no more.
+ * THE DATABASE'S CHECKS FOR THESE TABLES, over the connection given, read-only: settings, the catalog and the statistics
+ * views, never a row of a table. Every table is asked in the same statements: the settings once, the slot once, then one
+ * read of the named publication, or one of who owns the tables under Mason's own.
  */
-export async function sourceLiveChecks(pg: PgConnection, t: SourceTable, o: { repl: ProjectReplication; streaming: boolean; columns: readonly string[]; shown: string }): Promise<LiveCheck[]> {
+export async function sourceLiveVerdict(pg: PgConnection, asked: readonly LiveAsk[], o: LiveOptions): Promise<LiveVerdict> {
   const read = { server: await readServerFacts(pg), slot: await readSlotFacts(pg, o.repl.slot) };
   const facts = o.streaming ? ownReaderFreed(read.server, read.slot) : read;
-  const out = readinessChecks(facts.server, o.repl.slot, facts.slot, o.repl).map(asLive);
-  if (facts.server.standby && o.repl.owned) return out;   // its publication's refusal is above
+  const database = readinessChecks(facts.server, o.repl.slot, facts.slot, o.repl).map(asLive);
+  const tables = new Map<string, LiveCheck[]>();
+  if (facts.server.standby && o.repl.owned) return { database, tables };   // its publication's refusal is above
   if (o.repl.owned) {
-    out.push({ name: "publication", state: "ok", detail: `${o.repl.publication}, Mason's own: Mason adds ${entryName(t.source)} to it` });
-    return out;
+    const owned = await readOwned(pg, asked.map((a) => a.table));
+    for (const { table: t } of asked) {
+      const own = t.oid === undefined ? undefined : owned.get(t.oid);
+      tables.set(t.source, [own === true ? { name: "publication", state: "ok", detail: `${o.repl.publication}, Mason's own: Mason adds ${entryName(t.source)} to it` }
+        : own === false ? { name: "publication", state: "refused", detail: NOT_OWNER_WORDS }
+        // fail closed: a table it could not find by its oid (made again since the catalog was read)
+        : { name: "publication", state: "refused", detail: "Mason could not tell whether its database user owns this table, which Mason's own publication needs. Read the tables again and retry." }]);
+    }
+    return { database, tables };
   }
-  const keep = new Set(o.columns);
-  const copied = [{ source: t.source, columns: t.columns.filter((c) => keep.has(c.name)) }];
+  const copied = asked.map(({ table: t, columns }) => { const keep = new Set(columns); return { source: t.source, columns: t.columns.filter((c) => keep.has(c.name)) }; });
   const verdict = namedPublicationVerdict(await readNamedPublication(pg, o.repl.publication, copied), copied);
-  const gaps = publicationProblems(verdict, o.repl.publication, o.shown);
-  if (!gaps.length) out.push({ name: "publication", state: "ok", detail: `${o.repl.publication} carries ${entryName(t.source)}` });
-  for (const p of gaps) out.push({ name: "publication", state: "refused", detail: p.sql === null ? `${p.message} — ${p.fix}` : p.message, ...(p.sql !== null ? { sql: p.sql } : {}) });
-  return out;
+  const said = (gaps: ReturnType<typeof publicationProblems>): LiveCheck[] => gaps.map((p) =>
+    ({ name: "publication", state: "refused", detail: p.sql === null ? `${p.message} — ${p.fix}` : p.message, ...(p.sql !== null ? { sql: p.sql } : {}) }));
+  // the publication cannot be read through at all (it does not exist, or does not publish every change): every table's
+  if (verdict.refused !== null) {
+    database.push(...said(publicationProblems(verdict, o.repl.publication, o.shown)));
+    return { database, tables };
+  }
+  for (const { table: t } of asked) {
+    const gap = verdict.tables.get(t.source);
+    tables.set(t.source, gap === undefined ? [{ name: "publication", state: "ok", detail: `${o.repl.publication} carries ${entryName(t.source)}` }]
+      : said(publicationProblems({ ...verdict, tables: new Map([[t.source, gap]]) }, o.repl.publication, o.shown)));
+  }
+  return { database, tables };
+}
+
+/**
+ * WHETHER MASON'S DATABASE USER OWNS EACH TABLE, by its oid, in one statement of the catalog (issue 1219). Postgres adds
+ * a table to a publication only for its owner (`CREATE PUBLICATION … FOR TABLE`, `ALTER PUBLICATION … SET TABLE`): a
+ * member of the owning role, or a superuser. `pg_has_role(owner, 'USAGE')` answers exactly that. A table it does not
+ * find is not in the answer: could not tell.
+ */
+async function readOwned(pg: PgConnection, tables: readonly SourceTable[]): Promise<Map<number, boolean>> {
+  const oids = [...new Set(tables.map((t) => t.oid).filter((x): x is number => x !== undefined && Number.isSafeInteger(x) && x > 0))];
+  if (!oids.length) return new Map();
+  const text = (await pg.query(`SELECT coalesce(json_agg(json_build_array(c.oid, pg_has_role(c.relowner, 'USAGE'))), '[]')::text FROM pg_class c WHERE c.oid IN (${oids.join(", ")})`)).rows[0]?.[0];
+  if (typeof text !== "string") throw new Error("the read of the tables' owners answered no value");
+  return new Map((JSON.parse(text) as Array<[number, boolean]>).map(([oid, own]) => [Number(oid), own === true]));
+}
+
+/** One table's checks of the database, in a verdict's order: the database's, then its own against the publication. */
+export const liveOf = (v: LiveVerdict, source: string): LiveCheck[] => [...v.database, ...(v.tables.get(source) ?? [])];
+
+/** THE DATABASE'S CHECKS FOR ONE TABLE (`sourceLiveVerdict` asked of it alone): what the Sync choice shows, and what
+ *  `/api/pick` reads again at a save. */
+export async function sourceLiveChecks(pg: PgConnection, t: SourceTable, o: LiveOptions & { columns: readonly string[] }): Promise<LiveCheck[]> {
+  return liveOf(await sourceLiveVerdict(pg, [{ table: t, columns: o.columns }], o), t.source);
+}
+
+/**
+ * EVERY TABLE'S CHECKS FOR THE SYNC FOR ALL TABLES (issue 1219), as `planSyncForAll` reads them: the database's, and each
+ * table's whole, its own (`tableLiveChecks`) then the database's for it. A table the catalog lacks is not in it.
+ */
+export function liveForAll(v: LiveVerdict, tables: readonly SourceTable[]): LiveVerdict {
+  return { database: v.database, tables: new Map(tables.map((t) => [t.source, [...tableLiveChecks(t), ...(v.tables.get(t.source) ?? [])]])) };
 }
 
 /** The columns a table's entry in the file syncs (`copiedColumns`), every column for a table the file does not name:

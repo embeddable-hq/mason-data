@@ -116,14 +116,21 @@ const server = http.createServer((req, res) => {
   }
   // the sync for all tables (issue 1218): its choices, and what saving a sync would do — a long name and a big table
   if (url.pathname === "/api/sync-all" && req.method === "GET") {
-    if (!url.searchParams.has("sync")) return json({ now: { value: "off", from: "file" }, own: [`public.${LONG}`], polls: ["poll 5m", "poll 15m", "poll 1h", "poll 1d"], file: "/app/mason/sources/shop.yml" });
+    if (!url.searchParams.has("sync")) return json({ now: { value: "off", from: "file" }, own: [`public.${LONG}`], polls: ["poll 5m", "poll 15m", "poll 1h", "poll 1d"],
+      live: { allowed: true, checks: [{ name: "wal_level", state: "ok", detail: "logical" }] }, file: "/app/mason/sources/shop.yml" });
     const scan = { rows: 1200, scanSeconds: 0.001, everySeconds: 3600, busyPercent: 0, basis: "assumed", rowsPerSecond: 1_800_000 };
     const sync = url.searchParams.get("sync")!;
     const changed = NAMES.filter((n) => n !== LONG).map((n) => ({ table: `public.${n}`, now: { value: "off", from: "file" }, after: { value: sync, from: "file" }, rows: 1200, bytes: 8192,
       big: false, kept: false, cost: null, firstPoll: scan }));
     const big = { table: `public.${LONG}`, now: { value: "off", from: "entry" }, after: { value: "off", from: "entry" }, rows: 40_000_000, bytes: 9 * 1024 ** 3, big: true, kept: true,
       cost: { rows: 40_000_000, scanSeconds: 22, everySeconds: 3600, busyPercent: 1, basis: "assumed", rowsPerSecond: 1_800_000 }, firstPoll: null };
-    return json({ sync, now: { value: "off", from: "file" }, own: [`public.${LONG}`], switchOwn: false, tables: [...changed, big], changed: changed.length, already: false, file: "/app/mason/sources/shop.yml" });
+    // Live for all tables (issue 1219): the long-named table can't use it, a named publication lacking it, its line to run
+    const cannot = { table: `public.${LONG}`, now: { value: "off", from: "entry" }, after: { value: "off", from: "entry" }, rows: 40_000_000, bytes: 9 * 1024 ** 3, big: false, kept: true, cost: null, firstPoll: null,
+      cannotLive: [{ name: "publication", state: "refused", detail: `publication app_pub: public.${LONG} is not published`, sql: `ALTER PUBLICATION app_pub ADD TABLE public.${LONG};` },
+        { name: "primary key", state: "refused", detail: "it has no primary key, so logical replication cannot apply its changes by its key — poll it instead, or keep its sync off" }] };
+    const live = sync === "replication" ? [{ name: "WAL cap", state: "warn", detail: "max_slot_wal_keep_size is unlimited: while Mason is stopped its slot holds every byte of WAL", sql: "ALTER SYSTEM SET max_slot_wal_keep_size = '4GB';\nSELECT pg_reload_conf();" }] : null;
+    return json({ sync, now: { value: "off", from: "file" }, own: [`public.${LONG}`], switchOwn: false, tables: [...changed, sync === "replication" ? cannot : big], changed: changed.length, already: false, live,
+      file: "/app/mason/sources/shop.yml" });
   }
   if (url.pathname === "/api/remove") {
     let body = "";
@@ -308,28 +315,31 @@ for (const [what, attr, form] of [["the Sync choice", "data-choose-sync", "form[
   });
 }
 
-test(`the Sync for all tables line and its dialog, chosen and reviewed: nothing in the lists moves, the dialog inside the window with its Save in reach, the page never wider than the window: 375, 900 and 1280 px (issue 1218)`, { skip: noBrowser }, async () => {
-  for (const width of [375, 900, 1280]) {
+test(`the Sync for all tables line and its dialog, chosen and reviewed — a poll, and Live with a table that can't use it and its SQL (issue 1219): nothing in the lists moves, the dialog inside the window with its Save in reach, the page never wider than the window: 375, 900 and 1280 px (issue 1218)`, { skip: noBrowser }, async () => {
+  for (const [width, sync] of [375, 900, 1280].flatMap((w) => [[w, "poll 1h"], [w, "replication"]] as const)) {
     const p = await open(width);
     const before = await boxes(p);
     await p.click("#sync-all");
     await p.waitForSelector(".pop.ask:not([hidden]) form[data-sync-all-form]");
-    await p.click('.pop.ask:not([hidden]) input[name="sync"][value="poll 1h"]');
+    await p.click(`.pop.ask:not([hidden]) input[name="sync"][value="${sync}"]`);
     await p.click('.pop.ask:not([hidden]) form[data-sync-all-form] button[type="submit"]');
     await p.waitForSelector(".pop.ask:not([hidden]) form[data-sync-all-review]");
     await p.waitForTimeout(200);
     const after = await boxes(p);
-    const fit = await p.evaluate<{ pop: [number, number, number, number]; save: [number, number, number, number]; win: [number, number]; wide: number }>(`(() => {
+    const fit = await p.evaluate<{ pop: [number, number, number, number]; save: [number, number, number, number]; win: [number, number]; wide: number; sql: number[] }>(`(() => {
       const r = (e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
       const pop = document.querySelector(".pop.ask:not([hidden])");
-      return { pop: r(pop), save: r(pop.querySelector('button[type="submit"]')), win: [window.innerWidth, window.innerHeight], wide: document.documentElement.scrollWidth - window.innerWidth };
+      // a line of SQL wider than the dialog: it wraps inside its box, never past the dialog's edge
+      const sql = [...pop.querySelectorAll("pre.sql")].map((e) => e.getBoundingClientRect().right - pop.getBoundingClientRect().right);
+      return { pop: r(pop), save: r(pop.querySelector('button[type="submit"]')), win: [window.innerWidth, window.innerHeight], wide: document.documentElement.scrollWidth - window.innerWidth, sql };
     })()`);
     await p.close();
-    assert.deepEqual(after.filter((x, i) => x !== before[i]), [], `${width} px: nothing moved`);
+    assert.deepEqual(after.filter((x, i) => x !== before[i]), [], `${width} px, ${sync}: nothing moved`);
     const [l, t, r, b] = fit.pop, [w, h] = fit.win;
-    assert.ok(l >= 0 && t >= 0 && r <= w + 0.5 && b <= h + 0.5, `${width} px: the dialog inside the window (${fit.pop.join(", ")} of ${w}×${h})`);
-    assert.ok(fit.save[3] <= h + 0.5 && fit.save[1] >= 0, `${width} px: its Save in reach (${fit.save.join(", ")})`);
-    assert.ok(fit.wide <= 0, `${width} px: the page ${fit.wide} px wider than the window`);
+    assert.ok(l >= 0 && t >= 0 && r <= w + 0.5 && b <= h + 0.5, `${width} px, ${sync}: the dialog inside the window (${fit.pop.join(", ")} of ${w}×${h})`);
+    assert.ok(fit.save[3] <= h + 0.5 && fit.save[1] >= 0, `${width} px, ${sync}: its Save in reach (${fit.save.join(", ")})`);
+    assert.ok(fit.wide <= 0, `${width} px, ${sync}: the page ${fit.wide} px wider than the window`);
+    if (sync === "replication") assert.ok(fit.sql.length === 2 && fit.sql.every((x) => x <= 0.5), `${width} px: each line of SQL inside the dialog (${fit.sql.join(", ")})`);
   }
 });
 

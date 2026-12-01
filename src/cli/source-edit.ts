@@ -15,6 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Failure, FailureCode } from "./command.ts";
 import type { SourceTable } from "./preflight.ts";
+import type { LiveCheck, LiveVerdict } from "./sync-choice.ts";
 import { addedTables, catalogTable, chooseColumns, clashReason, copiedColumns, declaredReferences, editProblem, effectiveSync, entryComments, entryFields, entryName, entryProblems, everyColumnLeavesOut, findEntry, noKeyReason, parseSourceText, sourceFailure, sourceFileNames, sourcesDir,
   referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withFileSync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
   type Reference, type TableEntry, type WrittenEntry } from "./sources.ts";
@@ -582,8 +583,13 @@ export interface SyncForAllTable {
   rows: number | null; bytes: number | null;
   /** over BIG_TABLE_ROWS, and the new sync would poll it: it keeps its sync unless it is ticked (`big`) */
   big: boolean;
-  /** a big table not ticked: it keeps its sync, written on its own entry; its `after` is its `now` */
+  /** a big table not ticked, or a table that can't use Live (`cannotLive`): it keeps its sync, written on its own entry;
+   *  its `after` is its `now` */
   kept: boolean;
+  /** LIVE FOR ALL TABLES (issue 1219): the checks that keep this table from logical replication, each with its reason and
+   *  the SQL that fixes it where there is one (a named publication's `ALTER PUBLICATION … ADD TABLE …`); null for a table
+   *  that can use it, or that Live does not reach */
+  cannotLive: LiveCheck[] | null;
   /** what a poll at the new interval costs the database, for a big table (`pollLoad`), else null */
   cost: PollLoad | null;
   /** WHAT IT READS RIGHT AWAY: a table whose sync changes is read once at once, a scan of the whole table on the database
@@ -604,6 +610,8 @@ export interface SyncForAll {
   tables: SyncForAllTable[];
   /** how many tables' sync changes */
   changed: number;
+  /** Live for all tables: the database's own checks, its warnings among them (the WAL cap); null for Off or a poll */
+  live: LiveCheck[] | null;
   /** the file says so already: nothing is written */
   already: boolean;
   /** the sources file, absolute */
@@ -613,21 +621,31 @@ export interface SyncForAll {
 /** A poll's whole-table scan, whatever the interval: what reading a table once costs (`firstPoll`). */
 const ONE_SCAN: Extract<TableSync, { mode: "poll" }> = { mode: "poll", every: "1d", seconds: 86_400 };
 
+/** What the sync for all tables is asked to be: the sync, whether the tables with their own switch too, the big tables
+ *  ticked, and for Live every table's checks (`liveForAll`, src/cli/sync-choice.ts), read before. */
+export interface SyncForAllAsk { sync: TableSync; switchOwn: boolean; big: readonly string[]; live?: LiveVerdict }
+
 /**
- * THE SYNC FOR ALL TABLES, PLANNED (issue 1218): the file's top `sync:` set to `o.sync` (Off or a poll: Live for all
- * tables is not offered here yet), and what that does to each table, decided in ONE place for the page's list and the
- * write. A table with a `sync:` of its own keeps it, unless `o.switchOwn` takes it off. A table over BIG_TABLE_ROWS that
- * the new sync would poll keeps the sync it has, written on its own entry, unless `o.big` names it — as `mason add`
- * writes `sync: off` for a big table under a polling file: a poll scans the whole table on the database each time.
+ * THE SYNC FOR ALL TABLES, PLANNED (issue 1218): the file's top `sync:` set to `o.sync`, and what that does to each table,
+ * decided in ONE place for the page's list and the write. A table with a `sync:` of its own keeps it, unless `o.switchOwn`
+ * takes it off. A table over BIG_TABLE_ROWS that the new sync would poll keeps the sync it has, written on its own entry,
+ * unless `o.big` names it — as `mason add` writes `sync: off` for a big table under a polling file: a poll scans the
+ * whole table on the database each time.
+ *
+ * LIVE (issue 1219): a table the switch would put on logical replication is held to its checks (`o.live`, read in one
+ * pass). One that can't use Live keeps the sync it has, written on its own entry, so nothing about it changes silently
+ * and nothing starts a scan nobody asked for; its reasons are listed (`cannotLive`). A database check that refuses Live
+ * refuses the whole switch, unless no table would switch.
  */
-export function planSyncForAll(file: SourceFile, db: Pick<EditCatalog, "tables" | "measured">, o: { sync: TableSync; switchOwn: boolean; big: readonly string[] }):
+export function planSyncForAll(file: SourceFile, db: Pick<EditCatalog, "tables" | "measured">, o: SyncForAllAsk):
   { plan: Omit<SyncForAll, "already" | "file">; entries: TableEntry[] } {
-  if (o.sync.mode === "replication") throw new Refusal(400, "Live for all tables is not offered here yet: set Live on each table, or write sync: replication at the top of the sources file");
   const unknown = o.big.filter((t) => !file.tables.some((e) => e.table === t));
   if (unknown.length) throw new Refusal(400, `big names ${unknown.join(", ")}, which the sources file does not sync`);
   const top = effectiveSync(file, undefined);
   const after: SourceFile = { ...file, sync: o.sync };
   const tables: SyncForAllTable[] = [];
+  // how many tables the switch would put on logical replication, before their own checks
+  let intoLive = 0;
   const entries = file.tables.map((e) => {
     const t = db.tables.find((x) => x.source === e.table);
     const now = effectiveSync(file, e);
@@ -636,21 +654,42 @@ export function planSyncForAll(file: SourceFile, db: Pick<EditCatalog, "tables" 
     let then = effectiveSync(after, next);
     const changes = syncText(then.sync) !== syncText(now.sync);
     const big = changes && then.sync.mode === "poll" && t !== undefined && t.rows !== null && t.rows > BIG_TABLE_ROWS;
-    const kept = big && !o.big.includes(e.table);
-    // a big table not ticked keeps the sync it has, on its own entry (nothing written when it is its own already)
+    // into Live: the checks this table fails, else none (fail closed: a table not checked, or not on the database, can't)
+    const cannotLive = changes && then.sync.mode === "replication" ? liveRefused(t, o.live?.tables.get(e.table)) : null;
+    if (cannotLive !== null) intoLive++;
+    const kept = (big && !o.big.includes(e.table)) || (cannotLive !== null && cannotLive.length > 0);
+    // a big table not ticked, or one that can't use Live, keeps the sync it has, on its own entry (nothing written when
+    // it is its own already)
     const written = kept ? { ...e, sync: now.sync } : next;
     if (kept) then = effectiveSync(after, written);
     const measured = db.measured?.(e.table) ?? null;
     if (changes || big) {
       tables.push({ table: e.table, now: { value: syncText(now.sync), from: now.from }, after: { value: syncText(then.sync), from: then.from },
-        rows: t?.rows ?? null, bytes: t?.bytes ?? null, big, kept,
+        rows: t?.rows ?? null, bytes: t?.bytes ?? null, big, kept, cannotLive: cannotLive?.length ? cannotLive : null,
         cost: big && o.sync.mode === "poll" && t !== undefined ? pollLoad(t, o.sync, measured) : null,
         firstPoll: !kept && t !== undefined ? pollLoad(t, ONE_SCAN, measured) : null });
     }
     return written;
   });
+  const live = o.sync.mode === "replication" ? o.live?.database ?? [NOT_CHECKED] : null;
+  const refused = (live ?? []).filter((c) => c.state === "refused");
+  if (intoLive > 0 && refused.length) throw new Refusal(409, LIVE_REFUSED, { message: LIVE_REFUSED, code: "refused",
+    why: refused.map((c) => `${c.name}: ${c.detail}${c.sql ? ` (${c.sql})` : ""}`).join("\n"),
+    fix: "fix the database as said, then choose Live again; or choose Off or a poll for all tables, which needs none of this" });
   return { plan: { sync: syncText(o.sync), now: { value: syncText(top.sync), from: top.from === "file" ? "file" : "default" },
-    own: file.tables.filter((e) => e.sync !== null).map((e) => e.table), switchOwn: o.switchOwn, tables, changed: tables.filter((x) => !x.kept).length }, entries };
+    own: file.tables.filter((e) => e.sync !== null).map((e) => e.table), switchOwn: o.switchOwn, tables, changed: tables.filter((x) => !x.kept).length, live }, entries };
+}
+
+/** Live for all tables when the database refuses it: no table can be kept current by logical replication. */
+const LIVE_REFUSED = "the database can't keep tables current by logical replication, so Live can't be the sync for all tables";
+/** A check not read: what Live is then, refused (fail closed). */
+const NOT_CHECKED: LiveCheck = { name: "database", state: "refused", detail: "the database's checks for logical replication were not read" };
+
+/** The checks that keep a table from Live (`checks`: its own and the database's for it, `liveForAll`), none when it can
+ *  use it. A table the database lacks, or whose checks were not read, can't (fail closed). */
+function liveRefused(t: SourceTable | undefined, checks: readonly LiveCheck[] | undefined): LiveCheck[] {
+  if (t === undefined) return [{ name: "table", state: "refused", detail: "Mason can't find this table on the database now" }];
+  return (checks ?? [NOT_CHECKED]).filter((c) => c.state === "refused");
 }
 
 /**
@@ -659,7 +698,7 @@ export function planSyncForAll(file: SourceFile, db: Pick<EditCatalog, "tables" 
  * it is written (`writeChecked`). The one writer of the sources file, as `addEntry` is: a project whose files are
  * read-only is refused before (`sourceToEdit`).
  */
-export function setSyncForAll(at: EditTarget, db: EditCatalog, o: { sync: TableSync; switchOwn: boolean; big: readonly string[] }): SyncForAll {
+export function setSyncForAll(at: EditTarget, db: EditCatalog, o: SyncForAllAsk): SyncForAll {
   othersHold(at, db, [], "set the sync for all tables");
   const { plan, entries } = planSyncForAll(at.parsed, db, o);
   const changedEntries = entries.filter((e, i) => JSON.stringify(e.sync) !== JSON.stringify(at.parsed.tables[i]!.sync));

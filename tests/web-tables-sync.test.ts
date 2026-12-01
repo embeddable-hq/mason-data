@@ -473,7 +473,8 @@ test("the app: a choice ticked survives a poll's rewrite of the part — written
 // ------------------------------------------------------------------ the sync for all tables (issue 1218)
 
 /** `GET api/sync-all`'s choices, and what saving a sync for all tables would do (src/cli/source-edit.ts SyncForAll). */
-const ALL_CHOICES = { now: { value: "off", from: "file" }, own: ["public.orders", "public.events"], polls: ["poll 5m", "poll 15m", "poll 1h", "poll 1d"], file: "/app/mason/sources/shop.yml" };
+const ALL_CHOICES = { now: { value: "off", from: "file" }, own: ["public.orders", "public.events"], polls: ["poll 5m", "poll 15m", "poll 1h", "poll 1d"],
+  live: { allowed: true, checks: PASSING.slice(2) }, file: "/app/mason/sources/shop.yml" };
 const scan = (rows: number) => ({ rows, scanSeconds: rows / 1_800_000, everySeconds: 86_400, busyPercent: 0, basis: "assumed", rowsPerSecond: 1_800_000 });
 const ALL_PLAN = (big: string[] = []) => ({ sync: "poll 1h", now: { value: "off", from: "file" }, own: ["public.orders", "public.events"], switchOwn: false, file: "/app/mason/sources/shop.yml",
   changed: 1 + big.length, already: false,
@@ -492,6 +493,8 @@ test("the Sync for all tables line over Added: the sync every table follows, the
   for (const s of [stateOf({ sourcesReadOnly: "The project's files are read-only here (MASON_PROJECT_READONLY=1). Run mason add or mason remove in your project, commit the change, and deploy it." }), stateOf({ pageReadOnly: true })]) {
     const ro = renderTables(s, { syncAll: { open: true, choice: ALL_CHOICES } });
     assert.match(ro, /<p class="sync-all"><span class="sync-all-label">Sync for all tables:<\/span> <span class="syncnow dim" id="sync-all" title="[^"]+">Off<\/span>/);
+    // nothing can change here: how many have their own sync, never that they keep it (#1226's review)
+    assert.match(textOf(ro), / Sync for all tables: Off 2 tables have their own sync\. Added \(3\)/);
     assert.ok(!ro.includes("data-choose-sync-all") && !ro.includes("data-sync-all-form"), "no button, and no dialog even one the model says is open");
   }
   // a page that still edits its tables offers it
@@ -501,12 +504,14 @@ test("the Sync for all tables line over Added: the sync every table follows, the
 test("the Sync for all tables' choice: Off and the polls, the current one marked; the tables with their own named, switched only when ticked (issue 1218)", () => {
   const html = renderSyncAll(ALL_CHOICES, null);
   const text = textOf(html);
-  assert.match(text, /^How Mason keeps every table up to date after its first sync Tables follow this sync unless they have their own\. Live for all tables is not offered here: set Live on each table\. Off \(current\) Synced once\. /);
+  assert.match(text, /^How Mason keeps every table up to date after its first sync Tables follow this sync unless they have their own\. Off \(current\) Synced once\. /);
   assert.ok(text.includes("Every 15 minutes Scans each table on your database every 15 minutes."));
   assert.match(html, /<input type="radio" name="sync" value="off" checked>/);
   assert.match(html, /<input type="checkbox" name="switchOwn" value="1">/, "not ticked");
   assert.ok(text.includes("Also switch the 2 tables with their own sync orders, events. Left unticked, they keep their own sync."), text);
-  assert.ok(!html.includes('value="replication"'), "no Live here");
+  // Live last, allowed while the database's own checks pass, with what it keeps on the database (issue 1219)
+  assert.match(html, /<label class="choice"><input type="radio" name="sync" value="replication"> <span class="choice-body"><span><span class="choice-label">Live \(replication\)<\/span><\/span>/);
+  assert.ok(text.includes(`Live (replication) Changes stream from your database's change log. No scans. ${tables.LIVE_SLOT_WORDS as string}`), text);
   assert.match(html, /<button type="submit" class="primary small">Review changes<\/button>/);
   // ticked by the person: kept across a rewrite
   assert.match(renderSyncAll(ALL_CHOICES, null, { picked: "poll 1h", switchOwn: true }), /value="poll 1h" checked>.*name="switchOwn" value="1" checked>/s);
@@ -570,6 +575,59 @@ test("the app: Sync for all tables read, reviewed and saved — GET api/sync-all
   assert.match(popOf(app.view().tables!, "sync-all"), /data-sync-all-form=""/);
   call("cancelSyncAll");
   assert.equal(popOf(app.view().tables!, "sync-all"), "");
+});
+
+test("Live for all tables greyed out while one of the database's own checks refuses it, each with its reason and the SQL that fixes it; the current Live ticked, never greyed out (issue 1219)", () => {
+  const refused = { ...ALL_CHOICES, live: { allowed: false, checks: [FAILING[1], FAILING[2], PASSING[4]] } };
+  const html = renderSyncAll(refused, null);
+  const text = textOf(html);
+  assert.match(html, /<label class="choice disabled"><input type="radio" name="sync" value="replication" disabled>/);
+  assert.ok(text.includes("Live cannot be chosen: wal_level, replication role."), text);
+  assert.ok(text.includes(`fails wal_level ${FAILING[1]!.detail}`), text);
+  assert.match(html, /<strong>replication role<\/strong> mason_reader may not open a replication connection<pre class="sql"><code>ALTER ROLE mason_reader WITH REPLICATION;<\/code><\/pre>/);
+  assert.ok(!text.includes("WAL cap"), "a check that passes is not listed among the refusals");
+  // THE SYNC FOR ALL TABLES IS LIVE ALREADY (#1226's review): Live is the ticked current choice, never greyed out, so
+  // Review says what it changes; a poll or Off still chosen as before
+  for (const c of [{ ...ALL_CHOICES, now: { value: "replication", from: "file" } }, { ...refused, now: { value: "replication", from: "file" } }]) {
+    const now = renderSyncAll(c, null);
+    assert.match(now, /<label class="choice"><input type="radio" name="sync" value="replication" checked> <span class="choice-body"><span><span class="choice-label">Live \(replication\)<\/span> <span class="dim">\(current\)<\/span>/);
+    assert.equal([...now.matchAll(/ checked/g)].length, 1, "one choice ticked");
+  }
+  // an older run says nothing of Live: none offered
+  const { live: _, ...older } = ALL_CHOICES;
+  assert.ok(!renderSyncAll(older, null).includes('value="replication"'));
+});
+
+/** What saving Live for all tables would do: orders switches, events can't (a named publication lacks it), logs can't
+ *  (no primary key); the database's checks pass, with the WAL cap's warning (src/cli/source-edit.ts SyncForAll). */
+const LIVE_PLAN = { sync: "replication", now: { value: "off", from: "file" }, own: [], switchOwn: false, file: "/app/mason/sources/shop.yml", changed: 1, already: false,
+  live: [{ name: "wal_level", state: "ok", detail: "logical" }, { name: "WAL cap", state: "warn", detail: "max_slot_wal_keep_size is unlimited: while Mason is stopped its slot holds every byte of WAL", sql: "ALTER SYSTEM SET max_slot_wal_keep_size = '10GB';" }],
+  tables: [
+    { table: "public.orders", now: { value: "off", from: "file" }, after: { value: "replication", from: "file" }, rows: 1200, bytes: 8192, big: false, kept: false, cannotLive: null, cost: null, firstPoll: scan(1200) },
+    { table: "public.events", now: { value: "off", from: "file" }, after: { value: "off", from: "entry" }, rows: 5000, bytes: 65536, big: false, kept: true, cost: null, firstPoll: null,
+      cannotLive: [{ name: "publication", state: "refused", detail: "publication app_pub: public.events is not published", sql: "ALTER PUBLICATION app_pub ADD TABLE public.events;" }] },
+    { table: "public.logs", now: { value: "poll 5m", from: "file" }, after: { value: "poll 5m", from: "entry" }, rows: 10, bytes: 8192, big: false, kept: true, cost: null, firstPoll: null,
+      cannotLive: [FAILING[0]] },
+  ] };
+
+test("before saving Live for all tables: the tables it switches with their size and their one catch-up read; each table that can't use Live with its reasons and the SQL that fixes them, kept as it is; the database's warnings (issue 1219)", () => {
+  const html = renderSyncAll(ALL_CHOICES, LIVE_PLAN, { step: "review", picked: "replication" });
+  const text = textOf(html);
+  assert.match(text, /^Set the sync for all tables to Live \(replication\)\? Saving changes the sync of 1 table\. Mason reads each of them once right away, which scans the whole table on your database\. /);
+  assert.ok(text.includes("public.orders Off → Live (replication). About 1,200 rows, 8.0 KiB. Mason reads it once right away"), text);
+  assert.ok(text.includes("These 2 tables can't use Live. Each keeps the sync it has, on its own."), text);
+  assert.ok(text.includes("public.events Keeps Off. fails publication publication app_pub: public.events is not published"), text);
+  assert.match(html, /<pre class="sql"><code>ALTER PUBLICATION app_pub ADD TABLE public\.events;<\/code><\/pre>/, "the line for the database's owner to run");
+  assert.ok(text.includes(`public.logs Keeps Every 5 minutes. fails primary key ${FAILING[0]!.detail}`), text);
+  assert.ok(text.includes("warning WAL cap max_slot_wal_keep_size is unlimited"), text);
+  assert.ok(text.includes(tables.LIVE_SLOT_WORDS as string));
+  assert.ok(!text.includes("more than 1,000,000 rows"), "no big table's box under Live");
+  // one table that can't
+  const one = textOf(renderSyncAll(ALL_CHOICES, { ...LIVE_PLAN, tables: LIVE_PLAN.tables.slice(0, 2) }, { step: "review" }));
+  assert.ok(one.includes("This table can't use Live. It keeps the sync it has, on its own."), one);
+  // saved: how many kept their sync because they can't use Live
+  const saved = textOf(fn<(b: unknown) => string>(tables, "renderSyncAllSaved")(LIVE_PLAN));
+  assert.equal(saved, "Saved the sync for all tables: Live (replication). The sync of 1 table changed. Mason reads each of them once now. 2 tables that can't use Live kept their sync, on their own. Dismiss");
 });
 
 test("a poll every minute is said as every minute, never every 1 minute (the review of PR 1224)", () => {

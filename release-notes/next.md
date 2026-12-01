@@ -17,6 +17,17 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   with its size. Mason reads each of those tables once right away, which scans the whole table on your database. A
   table of more than 1,000,000 rows keeps the sync it has unless you tick it, and the page shows what each poll of it
   would cost your database. In a project deployed read-only, the line shows the sync with no button.
+- **The "Sync for all tables" line can set every table to Live (replication).** Before it saves, the page checks every
+  added table at once, reading only your database's settings and catalog. A table that can't use Live keeps the sync it
+  has, on its own entry, and the page lists it with the reason. It also shows the SQL that fixes it, where there is
+  some. For a table missing from the publication your sources file names, that is the `ALTER PUBLICATION … ADD TABLE …`
+  line for your database's owner to run. Mason never changes a publication you name. If your database can't run Live
+  at all, such as with `wal_level` not `logical`, Live is greyed out with the reason and the fix.
+- **A table's Sync choice now refuses Live for a table Mason's database user doesn't own, when your sources file names
+  no publication.** Mason makes its own publication then, and Postgres lets only a table's owner add the table to one.
+  Before, the choice offered Live, and saving it stopped the stream for every replicated table with `must be owner of
+  table`. To use Live for such a table, create a publication as its owner and name it at the top of your sources file.
+  `mason add <table> --sync replication` refuses it the same way while Mason runs.
 - **`mason add <table> --sync` refuses a value with a space that is not a plain space**, such as a no-break space
   pasted from a document. It also suggests `default` for a value close to it, such as `DEFAULT` or `defualt`.
 
