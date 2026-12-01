@@ -202,15 +202,17 @@ Four parts (`--parts`). Each run changes one thing from the run it names, over t
   `--quiet-load` and no other test run or other Postgres's statement is running. What it found is recorded either way.
 - **The disk.** A table whose estimate would leave less than `--reserve-gb` free is skipped, and the result says so.
 - **At the end**, and on Ctrl-C, every Mason is stopped, its slot and publication are dropped, and the cluster and the
-  project folders are removed. Mason's logs are kept in `<--out>.logs/`, without their line a statement, and every
-  commit's times in `<--out>.raw/`.
+  project folders are removed. Ctrl-C reaches every process of the group, the load process and Mason included. A load
+  process that ends before its result (a signal, a crash) ends the run the same way, with its error and exit 1, and
+  Ctrl-C ends it with exit 130. Nothing is started again after that. Mason's logs are kept in `<--out>.logs/`, without
+  their line a statement, and every commit's times in `<--out>.raw/`.
 
 ### What it needs
 
 - **PostgreSQL 18's programs** (`--pg-bin`, by default `/usr/lib/postgresql/18/bin`). Run as root, the cluster runs as
   the `postgres` user, so `--pg-data` must be a folder it can reach, such as `/var/lib/postgresql/bench-latency`.
-- **About 20 GB of free disk** for the default sizes. In the published run, 100 M rows took 10 GiB on Postgres and
-  0.7 GiB of Mason's, with Postgres's WAL beside them.
+- **About 20 GB of free disk** for the default sizes. In the published run (a 4 vCPU development container, not the
+  benchmark machine), 100 M rows took 10 GiB on Postgres and 0.7 GiB of Mason's, with Postgres's WAL beside them.
 - **Time.** About two and a half hours with the default `--stops 1,10,60`.
 
 ### Running it

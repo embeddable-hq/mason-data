@@ -63,13 +63,16 @@
  * checkout, one project a part, on loopback. The writer is the database's superuser; Mason's role owns the tables (so
  * Mason makes its own publication) and has REPLICATION. At the end every Mason is stopped, its slot and publication
  * dropped, the cluster stopped and its folder removed, and Mason's folders removed (its log kept in <--out>.logs/, without
- * its line per statement; every commit's times in <--out>.raw/). A signal (Ctrl-C) cleans up the same way. The result
- * is written after each part.
+ * its line per statement; every commit's times in <--out>.raw/). A signal (Ctrl-C, which reaches the load process and
+ * Mason too) or a load process that ends early ends every wait of the run (`ABORT`) and cleans up the same way: exit
+ * 130 or 143 for a signal, 1 with the error otherwise. A failed start removes the cluster it made. The result is
+ * written after each part.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes } from "node:crypto";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -93,6 +96,19 @@ const CATCH_UP_LIMIT_MS = 30 * 60_000;
 
 const now = (): number => performance.timeOrigin + performance.now();
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * THE RUN'S END, EARLY: a signal (Ctrl-C reaches every process of the group: the load process and Mason too), or a
+ * load process that ended before its result. Every wait of the run's own flow is a `pause`, which this ends at once, so
+ * nothing starts again beside the cleanup (a backlog part waiting to start Mason again).
+ */
+const ABORT = new AbortController();
+/** a wait of the run's flow: ends early, rejecting with the run's end, once the run is ending */
+const pause = async (ms: number): Promise<void> => { await delay(Math.max(0, ms), undefined, { signal: ABORT.signal }); };
+/** the run is ending: its first reason is kept */
+function endRun(reason: Error): void { if (!ABORT.signal.aborted) ABORT.abort(reason); }
+/** a signal's end of the run, told apart from a failure where the run's error is reported */
+export class Interrupted extends Error {}
 
 // --------------------------------------------------------------------------------------------- the runs
 
@@ -178,7 +194,7 @@ export function parseLatencyArgs(argv: string[]): LatencyOptions {
   const o: LatencyOptions = {
     pgBin: "/usr/lib/postgresql/18/bin", pgData: path.join(os.tmpdir(), `bench-latency-pg-${process.pid}`), work: os.tmpdir(), memoryBytes: 8 * 2 ** 30,
     parts: new Set(PARTS), lagRuns: LAG_RUNS.map((r) => r.name), seconds: 120, warmup: 10, stops: [1, 10, 60], sizes: [1e6, 1e7, 1e8], bigRows: 1e7,
-    pollSeconds: 5, polls: 6, queryClients: 4, reserveGb: 10, quietLoad: 1.0, quietWaitMinutes: 30, label: os.hostname(), disk: "not named (--disk)",
+    pollSeconds: 5, polls: 6, queryClients: 4, reserveGb: 10, quietLoad: 1.0, quietWaitMinutes: 30, label: "a machine not named (--label)", disk: "not named (--disk)",
     out: path.join(os.tmpdir(), "bench-latency.json"), probeMs: 50,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -328,7 +344,7 @@ export interface QuietCheck { load1: number; waitedSeconds: number; quiet: boole
 /** what else is on the machine: other Postgres clusters, how many of their sessions are running a statement, and test runs */
 export interface Others { clusters: number; busySessions: number; testRuns: number }
 export interface LagResult extends LagStats {
-  name: string; change: string; against: string | null; rate: number; rowsPerTx: number; table: string; tableRows: number; streamedAsBig: boolean;
+  name: string; change: string; against: string | null; rate: number; rowsPerTx: number; table: string; tableRows: number;
   seconds: number; achievedRate: number; lateStarts: number; unseen: number; partial: number; probeRttP50Ms: number; probeRttP99Ms: number;
   loopDelayP99Ms: number; writeErrors: number; probeErrors: number; queries: LoadResult["queries"]; quiet: QuietCheck;
 }
@@ -402,7 +418,7 @@ async function quietMachine(o: LatencyOptions, postmaster: number | null, log: (
       return { load1: round(load1, 2), waitedSeconds: round((Date.now() - t) / 1000, 0), quiet, others };
     }
     if (!said) { log(`  waiting for a quiet machine (${othersText(load1, others)})…`); said = true; }
-    await sleep(10_000);
+    await pause(10_000);
   }
 }
 
@@ -450,6 +466,17 @@ async function startCluster(o: LatencyOptions, log: (l: string) => void): Promis
     const r = spawnSync(init.cmd, init.args, { encoding: "utf8" });
     if (r.status !== 0) throw new Usage(`initdb ${o.pgData}: ${(r.stderr || r.stdout).trim().slice(0, 1000)}${root ? " (as root the cluster runs as the postgres user: --pg-data must be a folder it can reach, such as /var/lib/postgresql/bench-latency)" : ""}`);
   } finally { fs.rmSync(pwFile, { force: true }); }
+  // from here a failure removes the cluster it made (stopped first if it started)
+  try { return await configureCluster(o, asPostgres, superPassword, masonPassword, log); }
+  catch (e) {
+    try { stopCluster({ data: o.pgData, bin: o.pgBin, asPostgres }, log); }
+    catch (x) { log(`removing the cluster that did not start: ${(x as Error).message}`); }
+    throw e;
+  }
+}
+
+async function configureCluster(o: LatencyOptions, asPostgres: string[], superPassword: string, masonPassword: string, log: (l: string) => void): Promise<Cluster> {
+  const bin = (p: string): string => path.join(o.pgBin, p);
   const port = await freePort();
   const settings: Record<string, string> = {
     ...replicaSettings(o.memoryBytes, os.cpus().length),
@@ -484,7 +511,7 @@ async function startCluster(o: LatencyOptions, log: (l: string) => void): Promis
   };
 }
 
-function stopCluster(c: Cluster, log: (l: string) => void): void {
+function stopCluster(c: Pick<Cluster, "data" | "bin" | "asPostgres">, log: (l: string) => void): void {
   if (fs.existsSync(path.join(c.data, "postmaster.pid"))) {
     const stop = clusterCommand(c.asPostgres, path.join(c.bin, "pg_ctl"), ["-D", c.data, "-m", "fast", "-w", "stop"]);
     runChecked(stop.cmd, stop.args, "pg_ctl stop");
@@ -543,6 +570,8 @@ async function masonProject(o: LatencyOptions, cluster: Cluster, name: string, s
     dir, name, pgPort, get password() { return password; },
     async start() {
       if (child !== null) throw new Error(`Mason ${name} is running already (a bench bug)`);
+      // the run is ending: never start Mason again beside the cleanup
+      ABORT.signal.throwIfAborted();
       const out = fs.openSync(logFile, "a");
       const t = now();
       child = spawn(process.execPath, [MAIN, "serve"], { cwd: path.join(dir, "data"), env, stdio: ["ignore", out, out] });
@@ -554,12 +583,14 @@ async function masonProject(o: LatencyOptions, cluster: Cluster, name: string, s
         const ok = await fetch(`http://127.0.0.1:${health}/healthz`).then((r) => r.ok, () => false);
         if (ok) return now();
         if (now() - t > 15 * 60_000) throw new Error(`Mason ${name} did not answer /healthz in 15 minutes:\n${tail(logFile, 30)}`);
-        await sleep(100);
+        await pause(100);
       }
     },
     async stop() {
       const c = child;
       if (c === null) return;
+      // stopped already (Ctrl-C reached it too): nothing to wait for
+      if (c.exitCode !== null || c.signalCode !== null) { child = null; return; }
       const exited = new Promise<void>((r) => c.once("exit", () => r()));
       c.kill("SIGTERM");
       const t = setTimeout(() => { log(`  Mason ${name} did not stop in 3 minutes after SIGTERM: killed`); c.kill("SIGKILL"); }, 180_000);
@@ -632,37 +663,74 @@ interface LoadConfig {
 type FromLoad = { kind: "started"; t0: number } | { kind: "progress"; issued: number; seenThrough: number; oldestUnseenAck: number | null; at: number } | { kind: "result"; result: LoadResult };
 
 /** the load process: started, it writes and probes until the parent says stop; `progress` every 500 ms */
+/**
+ * A LOAD PROCESS'S LIFE, from its messages and its exit: when it started, its progress, its result, and `ended`, which
+ * rejects when it exits before its result (a signal, a crash) and never settles otherwise. Every promise here has a
+ * handler from the start: a load process that dies early fails the part waiting on it (through `ended`, which the run's
+ * waits race), never the whole process by an unhandled rejection that skips the cleanup.
+ */
+export interface LoadWatch {
+  t0: Promise<number>; result: Promise<LoadResult>; ended: Promise<never>;
+  last(): Extract<FromLoad, { kind: "progress" }> | null;
+  /** why it ended early, once it has */
+  death(): Error | null;
+}
+export function watchLoad(child: { on(event: "message", f: (m: FromLoad) => void): unknown; on(event: "exit", f: (code: number | null, signal: NodeJS.Signals | null) => void): unknown }): LoadWatch {
+  let last: Extract<FromLoad, { kind: "progress" }> | null = null, death: Error | null = null, done = false;
+  let started: (t: number) => void = () => undefined, resolve: (r: LoadResult) => void = () => undefined;
+  let rejectT0: (e: Error) => void = () => undefined, reject: (e: Error) => void = () => undefined, end: (e: Error) => void = () => undefined;
+  const t0 = new Promise<number>((r, j) => { started = r; rejectT0 = j; });
+  const result = new Promise<LoadResult>((r, j) => { resolve = r; reject = j; });
+  const ended = new Promise<never>((_, j) => { end = j; });
+  // handled here, so an early end is never an unhandled rejection; whoever awaits each still gets the error
+  for (const p of [t0, result, ended]) p.then(undefined, (e: Error) => { death ??= e; });
+  child.on("message", (m: FromLoad) => {
+    if (m.kind === "started") started(m.t0);
+    else if (m.kind === "progress") last = m;
+    else { done = true; resolve(m.result); }
+  });
+  child.on("exit", (code, signal) => {
+    if (done) return;
+    const e = new Error(`the load process ended (${signal ?? `exit ${code}`}) before its result`);
+    rejectT0(e); reject(e); end(e);
+  });
+  return { t0, result, ended, last: () => last, death: () => death };
+}
+
 class Load {
   private readonly child: ChildProcess;
-  private result: Promise<LoadResult>;
-  last: Extract<FromLoad, { kind: "progress" }> | null = null;
-  t0: Promise<number>;
+  private readonly watch: LoadWatch;
   constructor(cfg: LoadConfig) {
     this.child = fork(SCRIPT, ["--load-worker"], { stdio: ["ignore", "inherit", "inherit", "ipc"] });
-    let started: (t: number) => void = () => undefined;
-    this.t0 = new Promise((r) => { started = r; });
-    this.result = new Promise((resolve, reject) => {
-      this.child.on("message", (msg: FromLoad) => {
-        if (msg.kind === "started") started(msg.t0);
-        else if (msg.kind === "progress") this.last = msg;
-        else resolve(msg.result);
-      });
-      this.child.on("exit", (code) => reject(new Error(`the load process ended (exit ${code}) before its result`)));
-    });
+    this.watch = watchLoad(this.child);
+    // its end ends the run's waits (`pause`), so a part never goes on without its load
+    this.watch.ended.then(undefined, (e: Error) => endRun(e));
     this.child.send(cfg);
   }
+  get last(): Extract<FromLoad, { kind: "progress" }> | null { return this.watch.last(); }
+  get t0(): Promise<number> { return Promise.race([this.watch.t0, this.watch.ended]); }
   async stop(): Promise<LoadResult> {
-    this.child.send("stop");
-    return this.result;
+    if (this.watch.death() === null && this.child.connected) this.child.send("stop");
+    return this.watch.result;
   }
+  /** for a run that ends early: the process stopped, its result never asked for */
+  kill(): void { if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL"); }
 }
 
 async function loadWorker(cfg: LoadConfig): Promise<LoadResult> {
   const send = (m: FromLoad): void => { process.send!(m); };
   const loop = monitorEventLoopDelay({ resolution: 10 });
   loop.enable();
+  let lastSaid = "";
+  const said = (l: string): void => { if (l !== lastSaid) { lastSaid = l; process.stderr.write(`bench load: ${l}\n`); } };
   const writers: pg.Client[] = [];
-  for (let i = 0; i < cfg.writers; i++) { const c = new pg.Client({ connectionString: cfg.pg }); await c.connect(); writers.push(c); }
+  for (let i = 0; i < cfg.writers; i++) {
+    const c = new pg.Client({ connectionString: cfg.pg });
+    // a connection's error (the cluster stopping) fails the write in flight too, which the writer counts
+    c.on("error", (e: Error) => said(`a writer's connection: ${e.message}`));
+    await c.connect();
+    writers.push(c);
+  }
   const insert = INSERT_SQL(cfg.table);
   const ack: number[] = [], seen: number[] = [], due: number[] = [], started: number[] = [];
   let next = 0, stopping = false, writeErrors = 0;
@@ -692,8 +760,7 @@ async function loadWorker(cfg: LoadConfig): Promise<LoadResult> {
   // nothing more to wait for: seen, its write failed, or never started (the stop came first)
   const settled = (i: number): boolean => Number.isFinite(seen[i]!) || failed.has(i) || (written && !Number.isFinite(ack[i]!));
   const partialSeen = new Set<number>();
-  let lastSaid = "", lastProbe = 0;
-  const said = (l: string): void => { if (l !== lastSaid) { lastSaid = l; process.stderr.write(`bench load: ${l}\n`); } };
+  let lastProbe = 0;
   const probe = async (): Promise<void> => {
     let c: pg.Client | null = null;
     while (probing) {
@@ -729,6 +796,7 @@ async function loadWorker(cfg: LoadConfig): Promise<LoadResult> {
   let qErrors = 0;
   const querier = async (k: number): Promise<void> => {
     const c = new pg.Client(cfg.mason);
+    c.on("error", (e: Error) => said(`a querying client's connection: ${e.message}`));
     await c.connect();
     try {
       for (let j = k; !stopping; j++) {
@@ -789,10 +857,17 @@ async function steadyLoad(ctx: Ctx, label: string, mason: Mason, table: string, 
   during?: (load: Load, t0: number) => Promise<void>): Promise<LoadResult> {
   const txFirst = ctx.nextTx;
   const load = new Load({ pg: ctx.cluster.url, mason: mason.client(), table, rate, rowsPerTx, txFirst, writers: writersFor(rate, rowsPerTx), queries, drainMs: DRAIN_MS, probeMs: ctx.o.probeMs });
-  const t0 = await load.t0;
-  if (during !== undefined) await during(load, t0);
-  else await sleep(t0 - now() + totalSeconds * 1000);
-  const r = fromWire(await load.stop());
+  let r: LoadResult;
+  try {
+    const t0 = await load.t0;
+    if (during !== undefined) await during(load, t0);
+    else await pause(t0 - now() + totalSeconds * 1000);
+    r = fromWire(await load.stop());
+  } catch (e) {
+    // the load died, or the run is ending: its process is stopped, and the error goes on to the run's cleanup
+    load.kill();
+    throw e;
+  }
   ctx.nextTx += r.ack.length + 1;
   // every commit's times, from the load's start, beside the result: to read a run's lag over time
   const raw = `${ctx.o.out}.raw`;
@@ -827,7 +902,7 @@ async function lagPart(ctx: Ctx, mason: Mason, big: string | null): Promise<void
     const late = r.started.filter((s, i) => Number.isFinite(s) && r.due[i]! >= from && s - r.due[i]! > Math.max(50, 1000 / run.rate)).length;
     const res: LagResult = {
       name, change: run.change.replace("--big-rows", (big ?? "").replace("t_", "")), against: run.against, rate: run.rate, rowsPerTx: run.rowsPerTx, table, tableRows,
-      streamedAsBig: tableRows > 1_000_000, seconds: total - o.warmup, achievedRate: round(measured / (total - o.warmup), 2), lateStarts: late, unseen, partial: r.partial,
+      seconds: total - o.warmup, achievedRate: round(measured / (total - o.warmup), 2), lateStarts: late, unseen, partial: r.partial,
       probeRttP50Ms: r.probeRttMs.p50, probeRttP99Ms: r.probeRttMs.p99, loopDelayP99Ms: r.loopDelayP99Ms, writeErrors: r.writeErrors, probeErrors: r.probeErrors,
       queries: r.queries, quiet, ...stats,
     };
@@ -850,22 +925,22 @@ async function backlogPart(ctx: Ctx, mason: Mason): Promise<void> {
     log(`backlog: ${STEADY.rate} transactions a second, Mason stopped for ${minutes} minute(s)…`);
     let stoppedAt = 0, restartAt = 0, answeringAt = 0, endAt = 0, wal: number | null = null, steadyStats: LagStats | null = null, thresholdMs = 0;
     const r = await steadyLoad(ctx, `backlog-${minutes}min`, mason, "events", STEADY.rate, STEADY.rowsPerTx, 0, null, async (load, t0) => {
-      await sleep(t0 - now() + (o.warmup + 60) * 1000);
+      await pause(t0 - now() + (o.warmup + 60) * 1000);
       stoppedAt = now();
       await mason.stop();
-      await sleep(stoppedAt + minutes * 60_000 - now());
+      await pause(stoppedAt + minutes * 60_000 - now());
       wal = await slotWal(ctx);
       restartAt = now();
       answeringAt = await mason.start();
       // until the oldest transaction not yet seen committed under the threshold ago (or the limit), then 60 s more
       const limit = restartAt + Math.max(CATCH_UP_LIMIT_MS, 3 * minutes * 60_000);
       for (;;) {
-        await sleep(500);
+        await pause(500);
         const p = load.last;
         if (p !== null && p.at > restartAt && (p.oldestUnseenAck === null || p.at - p.oldestUnseenAck < CATCH_UP_FLOOR_MS)) break;
         if (now() > limit) { log(`  not caught up ${((now() - restartAt) / 60_000).toFixed(0)} minutes after the restart: measured as it is`); break; }
       }
-      await sleep(60_000);
+      await pause(60_000);
       endAt = now();
     });
     // the steady lag: what committed until 5 s before the stop (a commit just before it is seen only after the restart)
@@ -893,13 +968,13 @@ async function firstSyncPart(ctx: Ctx, mason: Mason, table: string, rows: number
   log(`first sync: ${STEADY.rate} transactions a second into events; ${table} (${rows.toLocaleString("en-US")} rows) added under sync: replication after 60 s…`);
   let addAt = 0, doneAt = 0, endAt = 0;
   const r = await steadyLoad(ctx, "first-sync", mason, "events", STEADY.rate, STEADY.rowsPerTx, 0, null, async (_load, t0) => {
-    await sleep(t0 - now() + (o.warmup + 60) * 1000);
+    await pause(t0 - now() + (o.warmup + 60) * 1000);
     addAt = now();
     const a = await mason.cli(["add", table, "--sync", "replication", "--yes", "--json"]);
     if (a.status !== 0) throw new Error(`mason add ${table} failed (exit ${a.status}): ${(a.stdout || a.stderr).slice(0, 2000)}`);
     await mason.ready();
     doneAt = now();
-    await sleep(60_000);
+    await pause(60_000);
     endAt = now();
   });
   const before = summary(r, r.t0 + o.warmup * 1000, addAt), during = summary(r, addAt, doneAt), after = summary(r, doneAt, endAt - 5000);
@@ -936,7 +1011,7 @@ async function pollPart(ctx: Ctx): Promise<void> {
         from = t0 + o.warmup * 1000;
         const limit = t0 + 60 * 60_000;
         for (;;) {
-          await sleep(5000);
+          await pause(5000);
           const polls = pollsOnSource(statementsOf(readLog(logFile), MASON_ROLE), table).filter((p) => p.startMs >= from);
           if (polls.length >= o.polls + 1 || now() > limit) break;
         }
@@ -1024,20 +1099,25 @@ export async function mainLatency(argv: string[]): Promise<number> {
     postgres: { version: "", settings: {} }, mason: { commit: commit(), engineMemory: `${Math.floor(o.memoryBytes / 2 / 2 ** 20)}MiB`, node: process.version },
     probeMs: o.probeMs, tables: [], lag: [], backlog: null, firstSync: null, poll: null, skipped: [],
   };
-  const cluster = await startCluster(o, log);
-  // a signal (Ctrl-C, a timeout) cleans up as the end does: every Mason retired, the cluster stopped and removed
+  // a signal (Ctrl-C, a timeout) ends the run's waits and cleans up as the end does: every Mason retired, the cluster
+  // stopped and removed. Ctrl-C reaches the load process and Mason too, so either may be gone by then
+  let cluster: Cluster | null = null;
   let cleaned: Promise<void> | null = null;
   const cleanup = (): Promise<void> => cleaned ??= (async () => {
-    for (const m of [...LIVE]) await retire(m, cluster, log).catch((e: Error) => log(`  retiring Mason ${m.name}: ${e.message}`));
-    stopCluster(cluster, log);
+    if (cluster === null) return;
+    const c = cluster;
+    for (const m of [...LIVE]) await retire(m, c, log).catch((e: Error) => log(`  retiring Mason ${m.name}: ${e.message}`));
+    stopCluster(c, log);
   })();
   const onSignal = (sig: NodeJS.Signals): void => {
     log(`${sig}: cleaning up…`);
+    endRun(new Interrupted(sig));
     cleanup().then(() => process.exit(sig === "SIGINT" ? 130 : 143), (e: Error) => { log(`cleaning up: ${e.message}`); process.exit(1); });
   };
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
   try {
+    cluster = await startCluster(o, log);
     const v = await sql<{ v: string }>(cluster.url, "SELECT version() AS v");
     f.postgres.version = v[0]!.v;
     // as SHOW says them (2GB), never pg_settings' number of its unit (262144 of 8kB)
@@ -1064,10 +1144,14 @@ export async function mainLatency(argv: string[]): Promise<number> {
     writeResult(o.out, f);
     log(`wrote ${o.out}`);
     return 0;
+  } catch (e) {
+    // the run's flow ended by its end: a signal's (the handler exits once the cleanup is done), or a load's death
+    const why = ABORT.signal.aborted ? ABORT.signal.reason as Error : null;
+    if (why instanceof Interrupted) { await cleanup(); return await new Promise<number>(() => undefined); }
+    throw why ?? e;
   } finally {
     await cleanup();
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    if (!(ABORT.signal.reason instanceof Interrupted)) { process.off("SIGINT", onSignal); process.off("SIGTERM", onSignal); }
   }
 }
 

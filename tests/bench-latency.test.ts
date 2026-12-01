@@ -7,11 +7,12 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import {
   LAG_RUNS, busySession, catchUp, lagStats, lagsBetween, masonPolls, parseInterval, parseLatencyArgs, parseMemory, pollsOnSource, runSeconds,
-  statementsOf, tableName, type LagStats, type LatencyFixture,
+  statementsOf, tableName, watchLoad, type LagStats, type LatencyFixture,
 } from "../scripts/bench-replica-latency.ts";
 import { Usage } from "../scripts/bench-replica.ts";
 
@@ -59,6 +60,41 @@ test("a quiet machine: another Postgres's session counts while it runs a stateme
   assert.equal(busySession("postgres: app shop 127.0.0.1(39014) idle in transaction"), false);
   assert.equal(busySession("postgres: logical replication launcher "), false);
   assert.equal(busySession("postgres: checkpointer "), false);
+});
+
+test("a load process that ends before its result fails the wait on it, and is never an unhandled rejection that skips the cleanup", async () => {
+  const unhandled: unknown[] = [];
+  const note = (e: unknown): void => { unhandled.push(e); };
+  process.on("unhandledRejection", note);
+  try {
+    // ended by a signal before it started (Ctrl-C reaches the process group): nothing awaited any of its promises yet
+    const early = new EventEmitter();
+    const w = watchLoad(early);
+    early.emit("exit", null, "SIGINT");
+    await new Promise((r) => setImmediate(r));
+    await assert.rejects(Promise.race([w.t0, w.ended]), /the load process ended \(SIGINT\) before its result/);
+    await assert.rejects(w.result, /before its result/);
+    assert.match(w.death()?.message ?? "", /SIGINT/);
+    // ended mid-run, after its start and progress: the wait on it ends, and so does the stop
+    const mid = new EventEmitter();
+    const m = watchLoad(mid);
+    mid.emit("message", { kind: "started", t0: 1000 });
+    mid.emit("message", { kind: "progress", issued: 5, seenThrough: 4, oldestUnseenAck: 990, at: 1001 });
+    assert.equal(await m.t0, 1000);
+    assert.equal(m.last()?.issued, 5);
+    mid.emit("exit", 1, null);
+    await assert.rejects(Promise.race([new Promise((r) => setTimeout(r, 1000)), m.ended]), /\(exit 1\) before its result/);
+    // ended after its result: a clean end, nothing rejects
+    const fine = new EventEmitter();
+    const f = watchLoad(fine);
+    const result = { t0: 0, ack: [], seen: [], due: [], started: [], partial: 0, probeRttMs: { n: 0, p50: 0, p99: 0 }, probeErrors: 0, writeErrors: 0, loopDelayP99Ms: 0, queries: null };
+    fine.emit("message", { kind: "result", result });
+    fine.emit("exit", 0, null);
+    assert.deepEqual(await f.result, result);
+    assert.equal(f.death(), null);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(unhandled, []);
+  } finally { process.off("unhandledRejection", note); }
 });
 
 test("every lag run but the baseline names a run it changes one thing of, and a slow rate runs for 60 commits", () => {
