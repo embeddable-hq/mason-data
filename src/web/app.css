@@ -552,6 +552,9 @@ form.sync-all-review ul.sync-all-changes li { margin: 0 0 var(--space-1); overfl
 form.sync-all-review fieldset.sync-all-big { margin: var(--space-2) 0; max-height: 16rem; overflow: auto; }
 form.sync-all-review fieldset.sync-all-big > label.choice { display: flex; align-items: baseline; gap: var(--space-2); margin: var(--space-1) 0; }
 form.sync-all-review code.name { overflow-wrap: anywhere; }
+/* its Save, Back and Cancel stay at the dialog's foot while the rest scrolls (Live lists the tables that can't use it,
+   each with its SQL, issue 1219): in reach in a short window too */
+form.sync-all-review > .pop-actions { position: sticky; bottom: calc(-1 * var(--space-3)); padding: var(--space-2) 0 var(--space-3); margin-bottom: calc(-1 * var(--space-3)); background: var(--surface); border-top: 1px solid var(--line); }
 /* THE TABLES LIST FITS ITS CARD AND NOTHING A CLICK DOES MOVES IT (src/web/pages/tables.js renderTables): nine short
    cells a row at FIXED widths (`table-layout: fixed`: a column is as wide as its header says, whatever a row's cells
    hold now), the name the column that gives (wrapped whole, never cut); every row two lines (its state over its bar, a

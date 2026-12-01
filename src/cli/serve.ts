@@ -123,13 +123,13 @@ export const SERVE: CommandSpec = {
                             refuses every change it is sent, through mason ui --ssh or the socket alike; the mason
                             commands beside it are unchanged (default 0)
     MASON_UI_READ_ONLY_ALLOW  tables: a read-only page still adds, removes and syncs tables on its Tables page (Add,
-                            Columns…, Name its key…, Remove, Sync now: POST /api/pick, /api/remove, /api/sync);
-                            users: it still adds, disables, enables and removes users and changes the addresses they
-                            connect from on its Users page (POST /api/users, POST /api/users/<name>/disable, /enable
-                            and /from, DELETE /api/users/<name>); tables,users both. It refuses every other change; an
-                            item that is not one of these, empty or named twice, or the setting without
-                            MASON_UI_READ_ONLY=1, is refused; MASON_PROJECT_READONLY=1 still refuses a table's Add or
-                            Remove (default unset: nothing)
+                            Columns…, Name its key…, Remove, Sync now, Sync for all tables: POST /api/pick,
+                            /api/remove, /api/sync, /api/sync-all); users: it still adds, disables, enables and
+                            removes users and changes the addresses they connect from on its Users page (POST
+                            /api/users, POST /api/users/<name>/disable, /enable and /from, DELETE /api/users/<name>);
+                            tables,users both. It refuses every other change; an item that is not one of these, empty
+                            or named twice, or the setting without MASON_UI_READ_ONLY=1, is refused;
+                            MASON_PROJECT_READONLY=1 still refuses a table's Add or Remove (default unset: nothing)
     MASON_UI_BACK_URL       a link back to the site that links to the web page, at the top of its sidebar, in the same
                             tab: a path on the page's host (/something, from the host's root, whatever path the page
                             is served under) or an https:// or http:// URL, with no user or password, printable ASCII,

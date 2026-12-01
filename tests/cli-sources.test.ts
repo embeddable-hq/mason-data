@@ -845,10 +845,11 @@ test("the sync for all tables (issue 1218): only the top sync: written; a table'
     const none = text.replace("sync: off   # every table\n", "");
     assert.equal(setAll(edit(none), db, { sync: OFF, switchOwn: false, big: [] }).changed, 0);
     assert.equal(fs.readFileSync(file, "utf8"), none.replace("tables:", "sync: off\ntables:"));
-    // refused, nothing written: Live (not offered here yet), a big table the file does not sync
+    // refused, nothing written: Live with no checks of the database read (fail closed, issue 1219), a big table the file
+    // does not sync
     const said = (f: () => unknown): string => { try { f(); } catch (e) { return (e as Error).message; } return "taken"; };
     assert.equal(said(() => setAll(edit(text), db, { sync: { mode: "replication" }, switchOwn: false, big: [] })),
-      "Live for all tables is not offered here yet: set Live on each table, or write sync: replication at the top of the sources file");
+      "the database can't keep tables current by logical replication, so Live can't be the sync for all tables");
     assert.equal(said(() => setAll(edit(text), db, { sync: OFF, switchOwn: false, big: ["public.nope"] })), "big names public.nope, which the sources file does not sync");
     assert.equal(fs.readFileSync(file, "utf8"), text);
     // a project whose files are read-only: refused before anything is read

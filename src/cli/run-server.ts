@@ -36,7 +36,7 @@ import type { PageNav } from "./ui-nav.ts";
 import { PAGE_READ_ONLY_WHY, pageAllows, pageReadOnlyRefusal, pageWrite, type PageArea } from "./ui-read-only.ts";
 import { maskedUrl, type Source, type SourceFacts, type SourceTable } from "./preflight.ts";
 import { CATALOG_READ_HEADER, type ActRead } from "./source-catalog.ts";
-import { liveColumns, POLL_PRESETS, syncChoice, type LiveCheck, type SyncChoice } from "./sync-choice.ts";
+import { liveColumns, liveForAll, liveOf, POLL_PRESETS, syncChoice, type LiveAsk, type LiveCheck, type LiveVerdict, type SyncChoice } from "./sync-choice.ts";
 import { liveReadinessFailure } from "./replication-mode.ts";
 import { unreplicable } from "./source-check.ts";
 import { errorJson, nextJson, type Failure, type NextStep } from "./command.ts";
@@ -175,10 +175,11 @@ export interface RunContext {
   /** a sources file that replicates a table, held to the database's checks for logical replication when this run never
    *  made them (it replicated nothing when it started): the refusal, or null when it may (absent: never refused) */
   checkReplication?: (file: SourceFile) => Promise<Failure | null>;
-  /** the database's checks for logical replication of one table (src/cli/sync-choice.ts `sourceLiveChecks`: read-only,
-   *  over one connection it closes), or why they could not be read, as a refused check — what the web page's Sync choice
-   *  shows and `/api/pick` re-reads at save. Absent: none can be read, so Live is refused (fail closed) */
-  liveChecks?: (table: SourceTable, columns: readonly string[]) => Promise<LiveCheck[]>;
+  /** the database's checks for logical replication of these tables (src/cli/sync-choice.ts `sourceLiveVerdict`:
+   *  read-only, in one pass over one connection it closes), or why they could not be read, as a refused check of the
+   *  database — what the web page's Sync choice and its Sync for all tables show, and `/api/pick` and `/api/sync-all`
+   *  read again at save. Absent: none can be read, so Live is refused (fail closed) */
+  liveChecks?: (asked: readonly LiveAsk[]) => Promise<LiveVerdict>;
   /** the sources file read as the run reads it, its URL resolved (src/cli/sources.ts readSource) */
   readSource: () => ProjectSource | Failure;
   /** the database's URL the run copies from, as the sources file resolved it at the start */
@@ -536,11 +537,19 @@ const NO_LIVE_CHECKS: LiveCheck = { name: "database", state: "refused", detail: 
 export async function tableSyncChoice(ctx: RunContext, table: string, live: Live): Promise<SyncChoice> {
   const t = catalogTableOf(ctx, table);
   const file = ctx.sources().file;
-  return syncChoice(t, file, ctx.duck.measured?.(t.source) ?? null, await live({ t, columns: liveColumns(t, file) }));
+  return syncChoice(t, file, ctx.duck.measured?.(t.source) ?? null, liveOf(await live([{ table: t, columns: liveColumns(t, file) }]), t.source));
 }
 
-/** The database's checks for one table and the columns its entry syncs, one at a time for the run (`oneAtATime`). */
-type Live = (a: { t: SourceTable; columns: readonly string[] }) => Promise<LiveCheck[]>;
+/** Every table the sources file names that the catalog has, with the columns its entry syncs: what Live for all tables
+ *  asks the database's checks of (a table the catalog lacks is said by `planSyncForAll`). */
+function liveAsks(ctx: RunContext, file: SourceFile): LiveAsk[] {
+  const tables = ctx.facts().tables;
+  return file.tables.flatMap((e) => { const t = tables.find((x) => x.source === e.table); return t === undefined ? [] : [{ table: t, columns: copiedColumns(t, e) }]; });
+}
+
+/** The database's checks for some tables and the columns each entry syncs, in one pass, one pass at a time for the run
+ *  (`oneAtATime`). */
+type Live = (asked: readonly LiveAsk[]) => Promise<LiveVerdict>;
 
 /**
  * A SWITCH TO `sync: replication` SAVED WHILE THE RUN IS UP, held to the database's checks AGAIN, now (issue 840: a
@@ -560,7 +569,7 @@ async function liveRefusal(ctx: RunContext, at: EditTarget, table: string, colum
   // for a table not added: every column) — a review finding: `--columns id,status` under a publication listing those two
   // was refused for missing the column it leaves out
   const entry = plannedEntry(at.parsed, catalogOf(ctx), t, columns, key, o).entry;
-  const refused = (await live({ t, columns: copiedColumns(t, entry) })).filter((c) => c.state === "refused");
+  const refused = liveOf(await live([{ table: t, columns: copiedColumns(t, entry) }]), t.source).filter((c) => c.state === "refused");
   if (!refused.length) return null;
   return liveReadinessFailure({ refused: refused.map((c) => ({ name: c.name, ok: false, detail: c.detail, ...(c.sql !== undefined ? { sql: c.sql } : {}) })), warnings: [] },
     [entryName(table)], shownPath(ctx.root, at.file), ctx.source.database);
@@ -989,8 +998,8 @@ export function createRunServer(ctx: RunContext): http.Server {
   // the tunnels open now (`openTunnel`): the only Hosts the guard takes beside this server's own
   const tunnels: PageTunnel[] = [];
   // the database's checks for logical replication: one at a time for the whole run, never on a timer (the page reads
-  // them when a table's Sync choice opens, and /api/pick again at save)
-  const live: Live = oneAtATime(({ t, columns }: { t: SourceTable; columns: readonly string[] }) => ctx.liveChecks !== undefined ? ctx.liveChecks(t, columns) : Promise.resolve([NO_LIVE_CHECKS]));
+  // them when a table's Sync choice or the Sync for all tables opens, and /api/pick and /api/sync-all again at save)
+  const live: Live = oneAtATime((asked: readonly LiveAsk[]) => ctx.liveChecks !== undefined ? ctx.liveChecks(asked) : Promise.resolve({ database: [NO_LIVE_CHECKS], tables: new Map() }));
   // read once, here: nothing a request names is ever read from disk
   const page = ctx.page ? pageFiles() : new Map<string, PageFile>();
   // the page's icon (MASON_UI_ICON, src/cli/ui-icon.ts), written into its HTML once, here: unset, the same bytes
@@ -1153,12 +1162,14 @@ export function createRunServer(ctx: RunContext): http.Server {
         } else if ((method === "GET" || method === "POST") && url.pathname === "/api/sync-all") {
           // THE SYNC FOR ALL TABLES (issue 1218; src/cli/source-edit.ts planSyncForAll, setSyncForAll): GET says what
           // setting it would do to each table, before the page saves it; POST writes it, through the one writer. A GET that
-          // names no sync answers the choices: the sync for all tables now, the tables with their own, the polls offered
+          // names no sync answers the choices: the sync for all tables now, the tables with their own, the polls offered,
+          // and Live with the database's own checks (issue 1219: a refused one greys it out, with its reason and fix)
           if (method === "GET" && !url.searchParams.has("sync")) {
             const at = sourceOnDisk(ctx);
             const top = effectiveSync(at.parsed, undefined);
+            const database = (await live(liveAsks(ctx, at.parsed))).database;
             sendJson(res, 200, { now: { value: syncText(top.sync), from: top.from === "file" ? "file" : "default" }, own: at.parsed.tables.filter((e) => e.sync !== null).map((e) => e.table),
-              polls: POLL_PRESETS.map((p) => `poll ${p}`), file: at.file });
+              polls: POLL_PRESETS.map((p) => `poll ${p}`), live: { allowed: database.every((c) => c.state !== "refused"), checks: database }, file: at.file });
             return;
           }
           const asked = method === "GET" ? { sync: url.searchParams.get("sync") ?? undefined, switchOwn: url.searchParams.get("switchOwn") === "1", big: url.searchParams.getAll("big") }
@@ -1171,8 +1182,10 @@ export function createRunServer(ctx: RunContext): http.Server {
           // checked against the database's tables as they are now
           if (!await readNow(ctx, req, res)) return;
           const at = sourceOnDisk(ctx);
-          if (method === "GET") { sendJson(res, 200, { ...planSyncForAll(at.parsed, catalogOf(ctx), o).plan, file: at.file }); return; }
-          const r = setSyncForAll(at, catalogOf(ctx), o);
+          // LIVE FOR ALL TABLES (issue 1219): every added table's checks read in one pass, before saving and again at the save
+          const checked = sync.mode === "replication" ? { ...o, live: liveForAll(await live(liveAsks(ctx, at.parsed)), ctx.facts().tables) } : o;
+          if (method === "GET") { sendJson(res, 200, { ...planSyncForAll(at.parsed, catalogOf(ctx), checked).plan, file: at.file }); return; }
+          const r = setSyncForAll(at, catalogOf(ctx), checked);
           // a file that still replicates a table is held to the start's checks, as an add is, and put back on a refusal
           const now = r.already || ctx.checkReplication === undefined ? null : parseSourceText(fs.readFileSync(at.file, "utf8"), at.parsed.name, at.file);
           const refused = now === null || "problems" in now ? null : await ctx.checkReplication!(now);

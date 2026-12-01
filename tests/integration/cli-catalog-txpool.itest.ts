@@ -99,7 +99,7 @@ test("behind a pooler in transaction mode, the web page's Live checks leave no s
   // the checks as src/cli/dev.ts runs them: one connection, closed after
   const pg = await connect();
   let checks;
-  try { checks = await boundedLiveChecks!(pg, t, { repl: { slot: `${tag}_slot`, publication: `${tag}_pub`, owned: false }, streaming: false, columns: ["id", "name"], shown: "mason/sources/app.yml" }, () => undefined); }
+  try { checks = await boundedLiveChecks!(pg, [{ table: t, columns: ["id", "name"] }], { repl: { slot: `${tag}_slot`, publication: `${tag}_pub`, owned: false }, streaming: false, shown: "mason/sources/app.yml" }, () => undefined).then((v) => [...v.database, ...(v.tables.get(t.source) ?? [])]); }
   finally { pg.close(); }
   assert.ok(checks.some((c) => c.name === "wal_level"), JSON.stringify(checks));
   assert.ok(checks.some((c) => c.name === "publication" && c.state === "refused"), "the named publication, which does not exist, read and refused");
