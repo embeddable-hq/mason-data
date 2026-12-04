@@ -314,6 +314,10 @@ export function goneWords(t: Pick<AddedTable, "schema">, at: Place | null): stri
   return `it was ${at.schema === t.schema ? "renamed" : "moved to another schema"} on the database, and is ${at.schema}.${at.table} now`;
 }
 
+/** how many times a look at the tables' names is asked when its answer holds two states of the catalog
+ *  (`Sync.placesNow`): a rename committing between its two reads, which a new statement sees whole */
+const PLACES_ATTEMPTS = 3;
+
 /** the catch-up mark of a streamed table the stream carried under another name (`refuseStreamed`'s `renamed`), or a
  *  look found renamed away (`placesMoved`) */
 const RENAMED_WHY = "after it was renamed on the database";
@@ -3171,6 +3175,11 @@ export class Sync {
    * EACH TABLE'S SHAPE AT ITS NAME NOW (`shapeSql`: null when the name is no table), AND WHERE ITS OID IS (`placeSql`,
    * issue 1199: a table renamed away keeps its oid), in ONE catalog query over the source already attached — or, given
    * `pg`, over that connection (a pass's replication check, before the source is attached). No lock, no row read.
+   *
+   * ONE STATE OF THE CATALOG, or none (issue 1216): `to_regclass` reads the catalog as it is now, and `pg_class` by oid
+   * as of the statement's snapshot, so a rename that commits between the two read the name as no table and the oid as
+   * still at that name. Such an answer could not tell, and was said as "renamed, and is public.ev now". It is asked
+   * again, as a new statement sees the commit on both sides, and one that keeps contradicting itself fails the check.
    */
   private async placesNow(w: DuckConnection | null, tables: readonly AddedTable[], pg?: PgConnection): Promise<Map<string, { shape: string | null; place: Place | null }>> {
     if (tables.length === 0) return new Map();
@@ -3178,9 +3187,15 @@ export class Sync {
     const oids = tables.map((t) => String(Math.trunc(t.oid ?? 0)));
     const sql = `SELECT s.i, ${shapeSql("to_regclass(s.n)")} AS shape, ${placeSql("s.o")} AS place ` +
       `FROM unnest(ARRAY[${names.join(", ")}]::text[], ARRAY[${oids.join(", ")}]::oid[]) WITH ORDINALITY AS s(n, o, i)`;
-    const rows = pg !== undefined ? (await pg.query(sql)).rows
-      : (await w!.runAndReadAll(`SELECT * FROM ${pq(sql)}`)).getRowsJS() as Array<[bigint | number | string, string | null, string | null]>;
-    return new Map(rows.map(([i, shape, place]) => [tables[Number(i) - 1]!.source, { shape: shape ?? null, place: placeOf(place ?? null) }]));
+    for (let attempt = 1; ; attempt++) {
+      const rows = pg !== undefined ? (await pg.query(sql)).rows
+        : (await w!.runAndReadAll(`SELECT * FROM ${pq(sql)}`)).getRowsJS() as Array<[bigint | number | string, string | null, string | null]>;
+      const out = new Map(rows.map(([i, shape, place]) => [tables[Number(i) - 1]!.source, { shape: shape ?? null, place: placeOf(place ?? null) }]));
+      // its name no table, and its oid still at its name: two states of the catalog in one answer
+      const torn = tables.filter((t) => { const p = out.get(t.source); return p?.shape === null && p.place?.schema === t.schema && p.place.table === t.table; });
+      if (torn.length === 0) return out;
+      if (attempt === PLACES_ATTEMPTS) throw new Error(`the database's catalog said ${torn.map((t) => t.source).join(", ")} both is and is not a table, ${PLACES_ATTEMPTS} times in a row (a rename committing as it was read): checked again at the next look`);
+    }
   }
 
   /**

@@ -134,7 +134,10 @@ paths:
   data; a whole read still fails, then checks). A change new to
   the run, or a table the run has set again since the read took it (`setAgain`: another oid or shape), is the change's:
   said in the log, never a failure, an error on its line or a back-off, and planned again from the table as it is now.
-  `shapeGate` never polls a table the run has taken as another oid since. A table whose oid changed has its back-off
+  `shapeGate` never polls a table the run has taken as another oid since. A `placesNow` answer that holds two states of
+  the catalog (its name no table, and its oid still at its name: `to_regclass` reads the catalog now, `pg_class` the
+  statement's snapshot, and a rename committed between them) is never acted on: asked again, `PLACES_ATTEMPTS` times,
+  then a failed check (it named "public.ev now" as where a renamed `ev` was). A table whose oid changed has its back-off
   cleared, as a column change does (`setTables`). DETECTOR: `tests/integration/duck-table-rename.itest.ts` "issue 1216",
   "issue 1241".
   **A replicated table's name is looked at on a schedule, never only when a pass is kicked** (issue 1208: a DROP, a
