@@ -2486,7 +2486,7 @@ test("the page's files fetch nothing from elsewhere and never touch the token: t
   assert.ok(files.includes(path.join("pages", "status.js")) && files.includes("shared.js"), "the pages' modules are checked with the rest");
   const html = fs.readFileSync(path.join(WEB, "index.html"), "utf8");
   // the nav's links are the page's own hash (#tables): nothing is loaded by them
-  assert.deepEqual([...html.matchAll(/(?:src|href)="([^"]*)"/g)].map((m) => m[1]!).filter((u) => !u.startsWith("#")), ["data:,", "app.css", "vendor/uplot-1.6.32/uPlot.min.css", "app.js"],
+  assert.deepEqual([...html.matchAll(/(?:src|href)="([^"]*)"/g)].map((m) => m[1]!).filter((u) => !u.startsWith("#")), ["data:,", "look.js", "app.css", "vendor/uplot-1.6.32/uPlot.min.css", "app.js"],
     "every file the page loads is the server's allowlist (or inline); the modules are imported by app.js");
   const { PAGE_ROUTES } = await import("../src/cli/run-server.ts") as { PAGE_ROUTES: Record<string, readonly [string, string]> };
   for (const f of files) {
@@ -2510,7 +2510,15 @@ test("the page's files fetch nothing from elsewhere and never touch the token: t
     }
     assert.ok(!/duckdb/i.test(text.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "")), `${f}: never the engine's name`);
     if (!f.endsWith(".js")) continue;
-    const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    let code = text.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    // ONE file keeps one thing in storage: the look a person chose (src/web/look.js, issue 1237), its id under its one
+    // key, read and written there alone. Nothing else of the page touches storage, and that file nothing else of it
+    const stored = [...code.matchAll(/\b(?:localStorage|sessionStorage|indexedDB)\b[^;]*|\bstorage\??\.\w+\([^)]*\)/g)].map((m) => m[0]);
+    if (f === "look.js") {
+      assert.deepEqual(stored, ["localStorage ?? null", "storage?.getItem(KEY)", "storage?.setItem(KEY, id)"], `${f}: storage holds the chosen look alone`);
+      assert.match(code, /const KEY = "mason-look";/, `${f}: under its one key`);
+      code = code.replace("win.localStorage ?? null", "null");
+    } else assert.deepEqual(stored, [], `${f}: nothing but src/web/look.js touches storage`);
     // the hash chooses the page shown (#status): it never holds the token, which the first request traded for the cookie
     // and dropped from the address; every other part of `location` (search, href) is refused, as the cookie and storage are.
     // `location.replace(…)` reads nothing: it leaves for a page the host replaced a view with (MASON_UI_NAV_*, issue 789),
@@ -2937,8 +2945,11 @@ test("the shell: a sidebar nav — Overview · Tables · Users, the Observabilit
     ["Sync events", "#observability/syncs?range=7d", true]], "a view shown is the current page, and its siblings' links keep the range");
   assert.equal([...renderNav("usage").matchAll(/aria-current/g)].length, 1, "one current page, never its group too");
   assert.equal(textOf(renderNav("status")), "Overview Tables Users Observability Queries Usage Sync events");
-  assert.match(renderNav("status"), /<li class="group"><p class="group-title" id="nav-observability">Observability<\/p><ul aria-labelledby="nav-observability"><li><a href="#observability\/queries">/,
+  assert.match(renderNav("status"), /<li class="group"><p class="group-title" id="nav-observability">Observability<\/p><ul aria-labelledby="nav-observability"><li data-page="queries"><a href="#observability\/queries">/,
     "the group is a heading over its links' list, which it names");
+  // each page's item carries its id, which gives it its page's own colour in a look that has one (app.css "the looks")
+  assert.deepEqual([...renderNav("status").matchAll(/<li data-page="(\w+)"><a href="([^"]+)"/g)].map((m) => [m[1], m[2]]),
+    [["status", "#overview"], ["tables", "#tables"], ["users", "#users"], ["queries", "#observability/queries"], ["usage", "#observability/usage"], ["syncs", "#observability/syncs"]]);
   // every link carries its icon inline: an SVG in currentColor, hidden from a reader (the label is the link's name)
   const icons = { "#overview": "layout-dashboard", "#tables": "table", "#users": "users", "#observability/queries": "square-terminal", "#observability/usage": "chart-column", "#observability/syncs": "logs" };
   for (const m of renderNav("status").matchAll(/<a href="([^"]+)"[^>]*>(.*?)<\/a>/gs)) {
@@ -4665,19 +4676,19 @@ test("the shell: the sidebar's project and a demo badge, its nav, its foot (upda
   const html = fs.readFileSync(path.join(WEB, "index.html"), "utf8");
   assert.equal(app.view().version, "Mason 0.9.0", "the version, as mason status's Mason line says it");
   assert.match(app.view().updated!, /^Updated .* ago$/);
-  assert.match(html, /<aside id="sidebar" class="sidebar">\s*<div class="side-head">.*<h1 class="brand">.*<p id="where" class="where"><\/p><span id="badge"><\/span>.*<\/div>\s*<div id="side-body" class="side-body">.*<nav id="nav" class="nav" aria-label="Pages">.*<\/nav>\s*<!--[^]*?-->\s*<div id="account" class="account"><\/div>\s*<div class="side-foot"><p id="updated" class="updated" aria-live="polite"><\/p><p id="version" class="version"><\/p><\/div>\s*<\/div>\s*<\/aside>/s,
-    "the sidebar: the project at its head, the nav, the account the host names (empty when none), when it was updated and the version at its foot");
+  assert.match(html, /<aside id="sidebar" class="sidebar">\s*<div class="side-head">.*<h1 class="brand">.*<p id="where" class="where"><\/p><span id="badge"><\/span>.*<\/div>\s*<div id="side-body" class="side-body">.*<nav id="nav" class="nav" aria-label="Pages">.*<\/nav>\s*<!--[^]*?-->\s*<div id="account" class="account"><\/div>\s*<!--[^]*?-->\s*<div class="look"><label for="look"><span id="look-icon"><\/span><span class="label">Theme<\/span><\/label><select id="look"><\/select><\/div>\s*<div class="side-foot"><p id="updated" class="updated" aria-live="polite"><\/p><p id="version" class="version"><\/p><\/div>\s*<\/div>\s*<\/aside>/s,
+    "the sidebar: the project at its head, the nav, the account the host names (empty when none), the Theme control, when it was updated and the version at its foot");
   assert.ok(!/class="topbar"|class="tabs"/.test(html), "no top nav beside it");
-  assert.match(html, /<nav id="nav" class="nav" aria-label="Pages"><ul><li><a href=/, "the nav is a list of links: Tab reaches each, Enter follows it");
+  assert.match(html, /<nav id="nav" class="nav" aria-label="Pages"><ul><li data-page="status"><a href=/, "the nav is a list of links: Tab reaches each, Enter follows it");
   assert.match(html, /<\/aside>\s*<div class="scrim" aria-hidden="true"><\/div>\s*<div class="content">\s*<div id="poll"><\/div>\s*<main>/, "the page beside the sidebar");
-  assert.match(html, /<section id="page-status" aria-labelledby="status-h">\s*<div class="page-head"><h2 id="status-h">Overview<\/h2><p class="desc">Mason syncs the tables you add from your Postgres and keeps them up to date\. Tools query them at Mason's own Postgres URL\.<\/p>/, "the Overview says what Mason is first, then that it is mason status's");
+  assert.match(html, /<section id="page-status" aria-labelledby="status-h" data-page="status">\s*<div class="page-head"><h2 id="status-h">Overview<\/h2><p class="desc">Mason syncs the tables you add from your Postgres and keeps them up to date\. Tools query them at Mason's own Postgres URL\.<\/p>/, "the Overview says what Mason is first, then that it is mason status's");
   const css = fs.readFileSync(path.join(WEB, "app.css"), "utf8");
   assert.match(css, /--sidebar-w: 232px/, "the sidebar's width, a token");
   assert.match(css, /@media \(min-width: 641px\) and \(max-width: 999px\) \{\s*\.sidebar \{ width: var\(--rail-w\); \}/, "below 1000 px an icon rail");
   assert.match(css, /\.nav a:hover \.label, \.nav a:focus-visible \.label \{ opacity: 1; \}/, "on the rail a label is its icon's tooltip, on hover and on focus");
   assert.match(css, /@media \(max-width: 640px\) \{\s*\.sidebar \{ position: sticky;/, "a phone: a top bar");
   assert.match(css, /\.sidebar\[data-open\] \.side-body \{ display: flex; \}/, "whose menu opens the nav as a sheet");
-  assert.match(css, /@media \(prefers-color-scheme: dark\)/, "a dark theme from the system's");
+  assert.match(css, /:root\[data-look="dark"\], :root\[data-look="dark"\] \[data-page\] \{/, "a dark look, which System shows when the computer is dark (src/web/look.js; tests/web-look.test.ts)");
   assert.equal([...css.matchAll(/@font-face/g)].length, 3, "Geist Sans, Geist Mono and the Zilla Slab display face, each its own face");
   assert.doesNotMatch(css, /gradient\(/, "no gradient");
 });
@@ -4687,7 +4698,7 @@ test("the vendored files: each a route, whole, pinned in its folder's name, with
   const vendor = webFiles().filter((f) => f.startsWith(`vendor${path.sep}`)).map((f) => f.split(path.sep).join("/")).sort();
   assert.deepEqual(vendor, ["vendor/README.md", "vendor/geist-1.7.2/Geist-Variable.woff2", "vendor/geist-1.7.2/GeistMono-Variable.woff2", "vendor/geist-1.7.2/LICENSE.txt",
     "vendor/lucide-1.56.0/LICENSE.txt", "vendor/lucide-1.56.0/chart-column.mjs", "vendor/lucide-1.56.0/circle-user.mjs", "vendor/lucide-1.56.0/layout-dashboard.mjs", "vendor/lucide-1.56.0/link.mjs", "vendor/lucide-1.56.0/logs.mjs",
-    "vendor/lucide-1.56.0/menu.mjs", "vendor/lucide-1.56.0/panel-top.mjs", "vendor/lucide-1.56.0/square-terminal.mjs", "vendor/lucide-1.56.0/table.mjs", "vendor/lucide-1.56.0/users.mjs", "vendor/lucide-1.56.0/x.mjs",
+    "vendor/lucide-1.56.0/menu.mjs", "vendor/lucide-1.56.0/palette.mjs", "vendor/lucide-1.56.0/panel-top.mjs", "vendor/lucide-1.56.0/square-terminal.mjs", "vendor/lucide-1.56.0/table.mjs", "vendor/lucide-1.56.0/users.mjs", "vendor/lucide-1.56.0/x.mjs",
     "vendor/uplot-1.6.32/LICENSE.txt", "vendor/uplot-1.6.32/uPlot.esm.js", "vendor/uplot-1.6.32/uPlot.min.css",
     "vendor/zilla-slab-5.3.0/LICENSE.txt", "vendor/zilla-slab-5.3.0/zilla-slab-latin-700-normal.woff2"]);
   const types: Record<string, string> = { woff2: "font/woff2", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8" };
@@ -7568,9 +7579,9 @@ test("a host's view in the app: its link in the sidebar's host group, current wh
   const v = app.view();
   assert.equal(v["host-h"], "Server &lt;b&gt;one&lt;/b&gt;", "the view's own title, as text");
   assert.ok(textOf(v["host-view"]!).includes("db.example.com"));
-  const navLinks = [...v.nav!.matchAll(/<li><a href="([^"]+)"([^>]*)>.*?<span class="label">(.*?)<\/span><\/a><\/li>/gs)].map((m) => [m[1], m[2], m[3]]).slice(-3);
-  assert.deepEqual(navLinks, [["/billing", ` rel="noreferrer"`, "Billing"], ["#host/2", ` aria-current="page"`, "Server"], ["#host/3", "", "&lt;img src=x onerror=alert(7)&gt;"]],
-    "a view links to its hash in the page, the current page while shown; a link elsewhere as before");
+  const navLinks = [...v.nav!.matchAll(/<li( data-page="host")?><a href="([^"]+)"([^>]*)>.*?<span class="label">(.*?)<\/span><\/a><\/li>/gs)].map((m) => [m[2], m[3], m[4], m[1] !== undefined]).slice(-3);
+  assert.deepEqual(navLinks, [["/billing", ` rel="noreferrer"`, "Billing", false], ["#host/2", ` aria-current="page"`, "Server", true], ["#host/3", "", "&lt;img src=x onerror=alert(7)&gt;", true]],
+    "a view links to its hash in the page, the current page while shown, an item of the host page (its colour); a link elsewhere as before");
   assert.match(v.nav!, /<a href="#host\/2" aria-current="page"><span class="icon" aria-hidden="true"><svg\s+class="lucide lucide-panel-top"/, "a view's icon is the page's panel, a link's the link");
   assert.equal([...v.nav!.matchAll(/aria-current/g)].length, 1);
   t += 2000;

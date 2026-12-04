@@ -205,6 +205,9 @@ export function tabs() {
 const navLink = (p, shown, href, replaced = undefined) => replaced !== undefined
   ? `<a href="${esc(replaced)}" rel="noreferrer">${icon(NAV_ICONS[p.id] ?? "")}<span class="label">${esc(p.title)}</span></a>`
   : `<a href="${esc(href)}"${p.id === shown ? ` aria-current="page"` : ""}>${icon(NAV_ICONS[p.id] ?? "")}<span class="label">${esc(p.title)}</span></a>`;
+/** A page's item of the nav: its id is `data-page`, which gives the item its page's own colour in a look that has one
+ *  (src/web/app.css "the looks"), as its section's does. */
+const navItem = (id, link) => `<li data-page="${esc(id)}">${link}</li>`;
 
 /**
  * THE SIDEBAR'S NAV: a link per page, each with its icon, the page shown marked as the current page; a group (the
@@ -219,12 +222,12 @@ export const renderNav = (shown, range = DEFAULT_RANGE, nav = null, hostView = n
   const links = hostLinks(nav);
   return `<ul>${tabs().map((t) => {
     const own = PAGES.find((p) => p.id === t.id);
-    if (own) return `<li>${navLink(own, shown, hashOf(own.id), replaced.get(own.id))}</li>`;
+    if (own) return navItem(own.id, navLink(own, shown, hashOf(own.id), replaced.get(own.id)));
     const pages = t.pages.map((id) => PAGES.find((p) => p.id === id));
     return `<li class="group"><p class="group-title" id="nav-${esc(t.id)}">${esc(t.title)}</p><ul aria-labelledby="nav-${esc(t.id)}">` +
-      pages.map((p) => `<li>${navLink(p, shown, hashOf(p.id, { range }), replaced.get(p.id))}</li>`).join("") + `</ul></li>`;
+      pages.map((p) => navItem(p.id, navLink(p, shown, hashOf(p.id, { range }), replaced.get(p.id)))).join("") + `</ul></li>`;
   }).join("")}${links.length ? `<li class="group host-nav"><ul aria-label="Links">${links.map((l) => l.view !== undefined
-    ? `<li><a href="${esc(hostHash(l.n))}"${shown === HOST_PAGE && String(hostView) === String(l.n) ? ` aria-current="page"` : ""}>${icon("panel-top")}<span class="label">${esc(l.label)}</span></a></li>`
+    ? `<li data-page="${HOST_PAGE}"><a href="${esc(hostHash(l.n))}"${shown === HOST_PAGE && String(hostView) === String(l.n) ? ` aria-current="page"` : ""}>${icon("panel-top")}<span class="label">${esc(l.label)}</span></a></li>`
     : `<li><a href="${esc(l.url)}" rel="noreferrer">${icon("link")}<span class="label">${esc(l.label)}</span></a></li>`).join("")}</ul></li>` : ""}</ul>`;
 };
 
@@ -474,6 +477,8 @@ export function createApp(fetchFn, now = () => new Date(), shown = "status") {
         version: typeof st?.engine?.version === "string" ? `Mason ${esc(st.engine.version)}` : "",
         // the phone's menu button: both icons, the stylesheet shows the one its aria-expanded says
         "menu-icon": icon("menu", "when-closed") + icon("x", "when-open"),
+        // the Theme control's icon (its options are src/web/look.js's, written before this script runs)
+        "look-icon": icon("palette"),
         // over the Failure, when the page shows a body read before it: as of when (a page that says it itself, the
         // Overview's word, `saysStale`, not twice)
         poll: m.pollFailure ? staleNote(app.stale(), pages.get(m.shown).saysStale === true) + renderFailure(m.pollFailure) : "",
@@ -823,7 +828,9 @@ export function start(doc, win) {
   win.addEventListener?.("resize", place);
   if (charts !== null) {
     win.addEventListener?.("resize", () => charts.resize());
-    win.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => charts.retheme());
+    // the look changed (the Theme control, or the computer's setting under System: src/web/look.js): every chart
+    // drawn again in its colours
+    win.MasonLook?.onChange(() => charts.retheme());
   }
   doc.addEventListener("visibilitychange", () => { void poll(); });
   win.setInterval(() => { void poll(); }, POLL_MS);

@@ -107,7 +107,7 @@ LOGS (docs/OBSERVABILITY.md "Pages" is their spec). All six pages are built on i
   browser keeps cookies per host, so one name let a second run log the first out) and is redirected to a URL
   without it; every change is checked against the page's Origin. So no login page, no token in JavaScript (the scripts
   read neither `location` — but its hash, the page shown, which never carries the token —, `document.cookie` nor
-  storage: `tests/web-page.test.ts`), and no change to the guard
+  storage, but the chosen look's id in look.js: `tests/web-page.test.ts`), and no change to the guard
   without `tests/cli-security.test.ts` and `tests/cli-run-server.test.ts`.
 - **On loopback alone, under both runs**: the page listens only through `listenOnLoopback` (src/cli/run-server.ts), which
   takes no address, because off loopback it would need TLS and a login, which are not designed; `MASON_UI_HOST` set
@@ -152,9 +152,15 @@ LOGS (docs/OBSERVABILITY.md "Pages" is their spec). All six pages are built on i
   chrome, labels, numbers and tables; Geist Sans for a sentence of prose) under a slab display face, Zilla Slab 700,
   for a page's title, the run's word, a card's number and a box's title — so the page reads as a tool's printout with a
   name of its own, not another developer site's. Every colour, space, radius, font and size is a custom property on
-  `:root` in src/web/app.css, redefined for dark under `prefers-color-scheme`, so a page restyles by tokens and both
-  themes come with it. Never a literal colour in a rule: a literal is the one place the dark theme forgets. A text
-  colour meets 4.5:1 on every surface it sits on, in both themes (the failed red is a rose, never read as the accent);
+  `:root` in src/web/app.css, so a page restyles by tokens and every look comes with it. **A look is one entry of
+  `LOOKS` (src/web/look.js) and one rule of colour tokens** (`:root[data-look="<id>"]`; Light's is `:root`, under every
+  look): one without a `base` (Dark) sets every colour Light writes, one on Light's base (Colourful) sets only what
+  differs, and adding a look changes nothing else. Never a literal colour outside a look's rule: a literal is the one
+  place a look forgets. Detector: tests/web-look.test.ts. The Theme control (System, then each look) is at the
+  sidebar's foot; System follows `prefers-color-scheme`. `look.js` is a classic script in the head, so the look is set
+  before the page is drawn, and it is the one file that touches storage: the chosen look's id, under `mason-look`
+  (issue 1237). A page's section and nav item carry `data-page`, so a look can colour each page by `var(--page)`. A
+  text colour meets 4.5:1 on every surface it sits on, in every look (the failed red is a rose, never read as the accent);
   the tints of a copy's bar (`--bar-ok/-warn/-bad` beside `--brick`, on `--bar-track`) are validated together by the dataviz
   skill's `validate_palette.js --pairs all` in both themes, and always beside the copy's word.
 - **Boxes are square, framed in a hairline, lifted by a quiet stone step** (`--drop`: a 1 px hairline-tone offset and

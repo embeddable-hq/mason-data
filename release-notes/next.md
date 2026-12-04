@@ -2,6 +2,12 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
 
 ## What changes
 
+- **The web page has a Theme control at the foot of its sidebar: System, Light, Dark or Colourful.** System is the
+  default, and it is what the page did before: it follows the computer's light or dark setting. Light and Dark keep
+  that look whatever the computer says. Colourful is the light look with a bright colour for each page, which marks its
+  sidebar item, its title and its buttons. Its charts each get their own colour. The choice is kept in the browser that
+  made it, so each person chooses their own. It is never sent to Mason or written to the project. A browser that keeps
+  no data for the page, such as a private window, takes the choice until the page is closed.
 - **The web page can put a table back on the sync set for all tables.** A table's Sync choice on the Tables page now
   starts with "Same as all tables", which says what that sync is now. Choose it to make the table follow the sync at
   the top of your sources file again. The other choices set the table on its own. A table set to Off on its own stays

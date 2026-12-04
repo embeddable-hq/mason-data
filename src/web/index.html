@@ -7,6 +7,9 @@
 <!-- no favicon request: an empty one, inline (img-src allows data:); mason serve's MASON_UI_ICON replaces it with the
      host's own, a data: URL too, when the run starts (src/cli/ui-icon.ts pageWithIcon) -->
 <link rel="icon" href="data:,">
+<!-- the page's look, set before the page is first drawn (src/web/look.js: a classic script, not deferred, so the page
+     never shows another look while it loads) -->
+<script src="look.js"></script>
 <!-- every file Mason's own, from its allowlist (src/cli/run-server.ts PAGE_ROUTES): the fonts are app.css's, vendored -->
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="vendor/uplot-1.6.32/uPlot.min.css">
@@ -26,9 +29,12 @@
   </div>
   <div id="side-body" class="side-body">
     <!-- the pages: one section each, the one shown chosen by the URL's hash; the links work before the script runs, which adds their icons -->
-    <nav id="nav" class="nav" aria-label="Pages"><ul><li><a href="#overview"><span class="label">Overview</span></a></li><li><a href="#tables"><span class="label">Tables</span></a></li><li><a href="#users"><span class="label">Users</span></a></li><li class="group"><p class="group-title" id="nav-observability">Observability</p><ul aria-labelledby="nav-observability"><li><a href="#observability/queries"><span class="label">Queries</span></a></li><li><a href="#observability/usage"><span class="label">Usage</span></a></li><li><a href="#observability/syncs"><span class="label">Sync events</span></a></li></ul></li></ul></nav>
+    <nav id="nav" class="nav" aria-label="Pages"><ul><li data-page="status"><a href="#overview"><span class="label">Overview</span></a></li><li data-page="tables"><a href="#tables"><span class="label">Tables</span></a></li><li data-page="users"><a href="#users"><span class="label">Users</span></a></li><li class="group"><p class="group-title" id="nav-observability">Observability</p><ul aria-labelledby="nav-observability"><li data-page="queries"><a href="#observability/queries"><span class="label">Queries</span></a></li><li data-page="usage"><a href="#observability/usage"><span class="label">Usage</span></a></li><li data-page="syncs"><a href="#observability/syncs"><span class="label">Sync events</span></a></li></ul></li></ul></nav>
     <!-- who is signed in to the host (mason serve's MASON_UI_ACCOUNT): empty, and not shown, until the state names it (src/web/app.js renderAccount) -->
     <div id="account" class="account"></div>
+    <!-- the page's look: its options written by src/web/look.js from its list of looks, the choice kept in this browser
+         alone; its icon written by the script (src/web/app.js) -->
+    <div class="look"><label for="look"><span id="look-icon"></span><span class="label">Theme</span></label><select id="look"></select></div>
     <div class="side-foot"><p id="updated" class="updated" aria-live="polite"></p><p id="version" class="version"></p></div>
   </div>
 </aside>
@@ -36,11 +42,11 @@
 <div class="content">
 <div id="poll"></div>
 <main>
-  <section id="page-status" aria-labelledby="status-h">
+  <section id="page-status" aria-labelledby="status-h" data-page="status">
     <div class="page-head"><h2 id="status-h">Overview</h2><p class="desc">Mason syncs the tables you add from your Postgres and keeps them up to date. Tools query them at Mason's own Postgres URL.</p></div>
     <div id="status"><div class="loading" aria-busy="true"><p class="dim">Asking Mason…</p><span class="skeleton block"></span></div></div>
   </section>
-  <section id="page-tables" aria-labelledby="tables-h" hidden>
+  <section id="page-tables" aria-labelledby="tables-h" hidden data-page="tables">
     <div class="page-head"><h2 id="tables-h">Tables</h2><p class="desc">The tables in your database. Add a table and Mason syncs it. Remove it and Mason stops syncing it and deletes its synced data.</p></div>
     <div id="tables-cards"></div>
     <!-- each label in a field with its control, as the request filters are: on a phone a field is a row, never a label left at a line's end -->
@@ -51,7 +57,7 @@
     </div>
     <div id="tables"></div>
   </section>
-  <section id="page-queries" aria-labelledby="queries-h" hidden>
+  <section id="page-queries" aria-labelledby="queries-h" hidden data-page="queries">
     <!-- an Observability view's head is ONE row: its title left, the time range the three share right (src/web/app.js renderSubnav) -->
     <div class="page-head"><div class="head-row"><h2 id="queries-h">Queries</h2><div id="range-queries" class="head-range"></div></div><p class="desc">Every query sent to Mason, newest first.</p></div>
     <form id="request-filters" class="toolbar" autocomplete="off">
@@ -69,7 +75,7 @@
     </form>
     <div id="request-log"></div>
   </section>
-  <section id="page-users" aria-labelledby="users-h" hidden>
+  <section id="page-users" aria-labelledby="users-h" hidden data-page="users">
     <div class="page-head"><h2 id="users-h">Users</h2><p class="desc">Create and manage users that you can connect to tools and services.</p></div>
     <div id="users"></div>
     <!-- the add box is the page's (src/web/pages/users.js): what it creates (renderAddKinds, only where a cloud
@@ -81,7 +87,7 @@
     <div id="users-connect"></div>
     <div id="users-mcp"></div>
   </section>
-  <section id="page-usage" aria-labelledby="usage-h" hidden>
+  <section id="page-usage" aria-labelledby="usage-h" hidden data-page="usage">
     <div class="page-head"><div class="head-row"><h2 id="usage-h">Usage</h2><div id="range-usage" class="head-range"></div></div><p class="desc">What Mason answered in the time range: who connected, what ran, and the SQL it refused as unsupported. Also each synced table's size. Click a client or a card to see its queries on <a href="#observability/queries">Queries</a>.</p></div>
     <div id="usage-kpis"></div>
     <div id="usage-charts"></div>
@@ -97,7 +103,7 @@
     <h3>Each synced table's own size</h3>
     <div id="usage-sizes"></div>
   </section>
-  <section id="page-syncs" aria-labelledby="syncs-h" hidden>
+  <section id="page-syncs" aria-labelledby="syncs-h" hidden data-page="syncs">
     <div class="page-head"><div class="head-row"><h2 id="syncs-h">Sync events</h2><div id="range-syncs" class="head-range"></div></div><p class="desc">What the sync did: each full sync, each failure and recovery, and each sync you started. Syncs that are still running are listed too, with how long they have run so far. The scheduled syncs that succeed are listed only when you tick Scheduled syncs. Mason's raw log is at the bottom, for debugging.</p></div>
     <div class="toolbar"><div id="syncs-filters" class="fields"></div><label class="check" for="syncs-failures-only"><input type="checkbox" id="syncs-failures-only"> Failures only</label><label class="check" for="syncs-scheduled"><input type="checkbox" id="syncs-scheduled"> Scheduled syncs</label></div>
     <div id="syncs-events"></div>
@@ -105,7 +111,7 @@
   </section>
   <!-- a view of the host's (mason serve's MASON_UI_NAV_LINKS { label, view }), at #host/<n>: its title and its sections
        written by the script from the host's JSON, as text (src/web/pages/host.js) -->
-  <section id="page-host" aria-labelledby="host-h" hidden>
+  <section id="page-host" aria-labelledby="host-h" hidden data-page="host">
     <div class="page-head"><h2 id="host-h">Host view</h2><p class="desc">What the site that serves this page says of this server, in its own words.</p></div>
     <div id="host-view"></div>
   </section>

@@ -459,8 +459,45 @@ beside its word (the failed red a rose, never the accent) — besides the patina
 nav row, a laid brick of the motifs, the primary action and a chart's mark. A copy's bar fills in patina while it copies,
 green once served, rose when it failed and amber when not kept current (`--bar-ok/-warn/-bad` on `--bar-track`): tints validated together, in both themes, by the
 dataviz skill's `validate_palette.js --pairs all` (each mid-lightness, chroma ≥ 0.10, worst colour-blind ΔE 7.0 light
-and 8.5 dark, worst normal-vision ΔE ≥ 17), never colour alone (the copy's word is beside the bar). It follows the system's light or dark theme, and every text colour meets WCAG AA, 4.5:1, on every surface it sits
-on in both (the lowest pair 4.63:1 light, 4.64:1 dark; the body text 13.9:1 and 13.1:1).
+and 8.5 dark, worst normal-vision ΔE ≥ 17), never colour alone (the copy's word is beside the bar). Every text colour meets WCAG AA, 4.5:1, on every surface it sits
+on in Light and Dark (the lowest pair 4.63:1 light, 4.64:1 dark; the body text 13.9:1 and 13.1:1).
+
+**The looks** (issue 1237). The sidebar's Theme control, at its foot over when it was updated, offers System, Light, Dark
+and Colourful. System is the default: it shows Light or Dark as the computer's setting says (`prefers-color-scheme`),
+and follows it when it changes. A look chosen holds whatever the computer says. On the icon rail the control is its
+palette icon, the select laid over it unseen, its label the tooltip; on a phone it is in the menu's sheet. The choice
+is a person's, kept in their browser (`localStorage`, `mason-look`, the look's id alone): never sent to the run, never
+in the project. A page served behind a host's proxy keeps it per address, as a browser keeps any page's storage, so
+every Mason page a person opens at one address shares it. Where the browser keeps no storage (a private window,
+storage blocked), the control works for the page while it is open, and the console says why once.
+
+- **A look is one entry and one rule.** `LOOKS` in `src/web/look.js` lists them; each is one rule of colour tokens in
+  `src/web/app.css` (`:root[data-look="<id>"]`). Light's rule is `:root`, under every look. A look without a `base`
+  (Dark) sets every token Light writes with a colour of its own; a look on Light's base (Colourful) sets only what
+  differs. A token Light derives from others (`var(…)` alone) follows the look by itself. No rule outside a look writes
+  a colour of its own. `tests/web-look.test.ts` holds all of this, so a look cannot drift from its list or forget a
+  colour. Adding a look is its entry in `LOOKS` and its rule, nothing else.
+- **The look is set before the page is drawn.** `look.js` is a classic script in index.html's `<head>`, before the
+  stylesheets: it sets `<html data-look>` before the body is parsed, so the page never flashes another look while it
+  loads (a module runs only after the page is parsed). It tells `app.js` when the look changes (`MasonLook.onChange`),
+  which draws the charts again in its colours.
+- **Each page can have its own colour.** A page's section and its sidebar item carry its id (`data-page`), and
+  `--page` is that page's `--page-<id>`. Each look's rule is set again on them, so a look can colour a page's accent,
+  title, current item and primary action by `var(--page)`. Light and Dark give every page the accent, so they look as
+  before. A chart reads its colours from its holder (`themeOf`), so its page's colour reaches it.
+- **Colourful** is Light's stone and words, with a bright colour per page: Overview `#1d4ed8`, Tables `#a21caf`, Users
+  `#0369a1`, Queries `#6d28d9`, Usage `#0e7490`, Sync events `#9333ea`, a host's view `#4338ca`, and the patina
+  `#2b6f70` outside any page (the mark, the one-time dialog). The page's colour is its title, its sidebar icon, its
+  current item (14 % of it on the sidebar's stone), its focus ring, its laid bricks, a copy's bar while it syncs, a
+  sparkline's dot and its primary action. Every page colour meets 4.5:1 as words on every surface of the light look
+  (the lowest 4.58:1, Usage's on the hover row), white words meet 4.5:1 on it (the lowest 5.36:1), and the words on a
+  current item at least 10.0:1. An icon on its current item meets 3:1 (the lowest 3.89:1, Sync events'). The states
+  keep their green, amber and rose: every page colour is a blue or a purple, at least ΔE 12 (OKLab ×100) from the
+  nearest state's colour. Usage's four charts are `#2563eb`, `#c026d3`, `#0891b2` and `#5b21b6`, by what each measures
+  (the spec's `hue`), each at least 3.5:1 on a chart's surface. The dataviz skill's validator passes them, all pairs,
+  on lightness, chroma and normal vision (worst ΔE 15.8). Four colours that keep clear of the states' hues cannot also
+  pass its colour-blind check (worst ΔE 5.0). Each chart is in its own card under its own title, so its colour never
+  carries what it shows.
 
 **The palette, and two alternates.** The accent is a patina because it is a mason's colour that is not brick: the
 verdigris on copper and old stone, cool and calm beside the warm stone white, and far in hue from every state (green,
@@ -479,7 +516,7 @@ Bluestone's bricks pass the same validator in both themes; clay rose keeps the p
 
 Every colour, space, radius, font and size is a CSS custom property on `:root` in `src/web/app.css` (`--bg`,
 `--surface`, `--line`, `--fg`, `--muted`, `--accent`, `--brick`, `--ok`, `--warn`, `--bad`, `--unknown`, `--stone-1/2`,
-`--drop`, `--chart-*`, `--font-sans`, `--font-mono`, `--font-display`, `--space-1…7`, `--radius*`, `--text-*`), set again for dark mode, so a page is restyled
+`--drop`, `--chart-*`, `--font-sans`, `--font-mono`, `--font-display`, `--space-1…7`, `--radius*`, `--text-*`), each colour set by a look ("The looks", above), so a page is restyled
 by its tokens. The components are helpers of `src/web/shared.js` (`status`, `card`, `cards`, `badge`, `button`,
 `panel`, `empty`, `skeleton`, `details`, `sortTh`, `moreRows`, `pop`); the charts, `src/web/charts.js`, each as wide as
 its card's content (re-measured whenever that width changes) under its title, inside the card.

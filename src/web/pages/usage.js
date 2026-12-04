@@ -60,7 +60,8 @@ const samplesOf = (usage) => usage && Array.isArray(usage.samples) ? usage.sampl
 export function usageSpecs(usage) {
   const samples = samplesOf(usage);
   const specs = [
-    ...CHARTS.map(([key, label, field, kind, format, unit]) => [key, { kind, label: chartTitle(key, label, usage?.stepSeconds), format, unit, ...seriesOf(samples, field) }]),
+    // each chart its own colour where the look has more than one (`hue`, src/web/charts.js): its place in CHARTS
+    ...CHARTS.map(([key, label, field, kind, format, unit], i) => [key, { kind, label: chartTitle(key, label, usage?.stepSeconds), format, unit, hue: i + 1, ...seriesOf(samples, field) }]),
     ...Object.values(SPARKS).map(([key, label, field]) => [key, { kind: "spark", label, ...seriesOf(samples, field) }]),
   ];
   return Object.fromEntries(specs.filter(([, spec]) => drawable(spec)));

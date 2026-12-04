@@ -16,11 +16,12 @@ import xIcon from "./vendor/lucide-1.56.0/x.mjs";
 import linkIcon from "./vendor/lucide-1.56.0/link.mjs";
 import panelTop from "./vendor/lucide-1.56.0/panel-top.mjs";
 import circleUser from "./vendor/lucide-1.56.0/circle-user.mjs";
+import paletteIcon from "./vendor/lucide-1.56.0/palette.mjs";
 
 /** The icons the page draws, by Lucide's name: each an inline SVG in `currentColor` (its size and stroke the stylesheet's). */
 export const ICONS = { "layout-dashboard": layoutDashboard, table: tableIcon, users: usersIcon, "square-terminal": squareTerminal,
   "chart-column": chartColumn, logs: logsIcon, menu: menuIcon, x: xIcon, link: linkIcon, "panel-top": panelTop,
-  "circle-user": circleUser };
+  "circle-user": circleUser, palette: paletteIcon };
 
 /** An icon, inline and decorative (the label beside it, or its control's own label, is what a reader hears):
  *  `icon("table")`. A name it does not know is no icon. */

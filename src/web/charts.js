@@ -8,9 +8,10 @@
  *   1. its renderer writes a holder where the chart goes — `spark(key, label)` or `seriesChart(key, label)` — an empty
  *      div that takes no room until it is drawn;
  *   2. its `charts()` (the page module contract, src/web/app.js) returns `{ [key]: spec }`, a spec being
- *      `{ kind: "spark" | "bars" | "line", x: seconds[], y: (number | null)[], label, format?(v) → text, unit? }`
+ *      `{ kind: "spark" | "bars" | "line", x: seconds[], y: (number | null)[], label, format?(v) → text, unit?, hue? }`
  *      (`format` says a hovered value exactly, as the tables do; `unit` — "bytes", "ms", else a count — the axis's
- *      compact labels and steps: `axisFormat`, `axisIncrs`; the time axis's labels follow the span, `timeTick`)
+ *      compact labels and steps: `axisFormat`, `axisIncrs`; `hue` — 1 to CHART_HUES — a series chart's colour, by
+ *      what it measures; the time axis's labels follow the span, `timeTick`)
  *      (`seriesOf(samples, field)` makes x and y from /api/usage's samples);
  *   3. the shell, after it writes the page, calls `mount(specs)` of ONE `createCharts`: a chart is made once per key,
  *      moved into the holder a rewrite made, given its new data when the data changed, and destroyed when its key or
@@ -37,13 +38,24 @@ export function seriesOf(samples, field) {
 export const drawable = (spec) => spec !== undefined && spec !== null && Array.isArray(spec.x) && spec.x.length >= 2 &&
   spec.y.filter((v) => v !== null).length >= 2;
 
-/** The colours and the font a chart is drawn in, from the page's tokens (light or dark: the stylesheet chooses). */
-function themeOf(doc, win) {
-  const cs = win.getComputedStyle(doc.documentElement);
+/** How many colours a series chart is drawn in, by its spec's `hue` (`--chart-1` …): one each in a look with one
+ *  accent, four distinct ones in a look with more (src/web/app.css "the looks"). */
+export const CHART_HUES = 4;
+
+/** The colours and the font a chart is drawn in, from the page's tokens as its holder reads them (the look, and its
+ *  page's own colour in a look that has one: src/web/look.js; the stylesheet chooses). */
+export function themeOf(doc, win, el = doc.documentElement) {
+  const cs = win.getComputedStyle(el);
   const v = (k, d) => cs.getPropertyValue(k).trim() || d;
-  return { trend: v("--chart-trend", "#a8a8a8"), mark: v("--chart-mark", "#0070f3"), grid: v("--chart-grid", "#ebebeb"),
-    text: v("--chart-text", "#8f8f8f"), font: v("--font-mono", "monospace") };
+  const mark = v("--chart-mark", "#0070f3");
+  return { trend: v("--chart-trend", "#a8a8a8"), mark, grid: v("--chart-grid", "#ebebeb"),
+    text: v("--chart-text", "#8f8f8f"), font: v("--font-mono", "monospace"),
+    hues: Array.from({ length: CHART_HUES }, (_, i) => v(`--chart-${i + 1}`, mark)) };
 }
+
+/** A series chart's colour: its spec's `hue` (1 to CHART_HUES, by what it measures, so a chart keeps its colour
+ *  whichever others are drawn), else the mark's. */
+export const hueOf = (spec, theme) => theme.hues?.[(spec.hue ?? 1) - 1] ?? theme.mark;
 
 /** The index of a series' last value: where a sparkline's one marker goes (the latest period, in the accent). */
 const lastIndex = (y) => { for (let i = y.length - 1; i >= 0; i--) if (y[i] !== null) return i; return -1; };
@@ -131,9 +143,10 @@ export function chartOptions(spec, theme, width, height, uPlot) {
   const axisFont = `11px ${theme.font}`;
   const span = spec.x.length ? spec.x[spec.x.length - 1] - spec.x[0] : 0;
   const axis = axisFormat(spec.unit);
+  const colour = hueOf(spec, theme);
   return {
     width, height, padding: [10, 24, 0, 0], legend: { show: true, live: true }, select: { show: false },
-    cursor: { drag: { x: false, y: false }, points: { size: 8, fill: theme.mark } },
+    cursor: { drag: { x: false, y: false }, points: { size: 8, fill: colour } },
     ...(typeof uPlot?.tzDate === "function" ? { tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), "Etc/UTC") } : {}),
     scales: { x: { time: true }, y: { range: zero } },
     axes: [
@@ -143,7 +156,7 @@ export function chartOptions(spec, theme, width, height, uPlot) {
     series: [
       // the read-out under the chart: the hovered time and its EXACT value (the axis is compact; the read-out is the table's)
       { label: "At", value: (_u, v) => v === null ? "–" : readoutTime(v, span) },
-      { label: spec.label, stroke: theme.mark, width: bars ? 0 : 2, ...(bars ? { fill: theme.mark, paths: uPlot.paths.bars({ size: [0.7, 48], gap: 2 }) } : {}),
+      { label: spec.label, stroke: colour, width: bars ? 0 : 2, ...(bars ? { fill: colour, paths: uPlot.paths.bars({ size: [0.7, 48], gap: 2 }) } : {}),
         points: { show: false }, value: (_u, v) => v === null ? "–" : fmt(v) },
     ],
   };
@@ -185,12 +198,13 @@ export function createCharts({ doc, win, load = () => import(UPLOT).then((m) => 
     const at = holders();
     // a chart whose key, data or holder is gone is destroyed: a rewrite of the part replaced its holder, and nothing else holds it
     for (const key of [...live.keys()]) if (!drawable(specs[key]) || !at.has(key)) destroy(key);
-    const theme = themeOf(doc, win);
     for (const [key, spec] of Object.entries(specs)) {
       const el = at.get(key);
       if (!drawable(spec) || el === undefined) continue;
       const c = live.get(key);
       if (c === undefined) {
+        // its colours as its holder reads them: a page with a colour of its own draws its charts in it
+        const theme = themeOf(doc, win, el);
         const { width, height } = size(show(el), spec.kind);
         live.set(key, { el, width, plot: new lib(chartOptions(spec, theme, width, height, lib), [spec.x, spec.y], el), sig: signature(spec) });
         watch(key, el);
@@ -219,7 +233,7 @@ export function createCharts({ doc, win, load = () => import(UPLOT).then((m) => 
       draw(last);
       return true;
     },
-    /** The theme changed (light ↔ dark): every chart made again in the new colours. */
+    /** The look changed (src/web/look.js): every chart made again in its colours. */
     retheme() { for (const key of [...live.keys()]) destroy(key); if (lib !== null) draw(last); },
     /** The window was resized: each chart to its holder's size. */
     resize() { for (const [key, c] of live) fit(key, c); },

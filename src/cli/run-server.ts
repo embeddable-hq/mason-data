@@ -831,6 +831,8 @@ export const PAGE_ROUTES: Readonly<Record<string, readonly [file: string, type: 
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/app.css": ["app.css", "text/css; charset=utf-8"],
+  // the page's look, set in its <head> before it is drawn (a classic script, not a module: src/web/look.js)
+  "/look.js": ["look.js", "text/javascript; charset=utf-8"],
   // the shell's shared helpers and one module per page (src/web/app.js has the page module contract)
   "/routes.js": ["routes.js", "text/javascript; charset=utf-8"],
   "/shared.js": ["shared.js", "text/javascript; charset=utf-8"],
@@ -857,6 +859,7 @@ export const PAGE_ROUTES: Readonly<Record<string, readonly [file: string, type: 
   "/vendor/uplot-1.6.32/LICENSE.txt": ["vendor/uplot-1.6.32/LICENSE.txt", "text/plain; charset=utf-8"],
   // the nav's icons (src/web/shared.js ICONS): Lucide's, one ES module per icon, each its SVG as a string
   "/vendor/lucide-1.56.0/circle-user.mjs": ["vendor/lucide-1.56.0/circle-user.mjs", "text/javascript; charset=utf-8"],
+  "/vendor/lucide-1.56.0/palette.mjs": ["vendor/lucide-1.56.0/palette.mjs", "text/javascript; charset=utf-8"],
   "/vendor/lucide-1.56.0/chart-column.mjs": ["vendor/lucide-1.56.0/chart-column.mjs", "text/javascript; charset=utf-8"],
   "/vendor/lucide-1.56.0/layout-dashboard.mjs": ["vendor/lucide-1.56.0/layout-dashboard.mjs", "text/javascript; charset=utf-8"],
   "/vendor/lucide-1.56.0/logs.mjs": ["vendor/lucide-1.56.0/logs.mjs", "text/javascript; charset=utf-8"],
