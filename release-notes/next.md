@@ -159,3 +159,11 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   catalog table is read: a join, a subquery, a WITH query, a UNION, or a view of your database that reads one. Query
   the catalog in a statement of its own, and the synced tables in another. A query of `pg_catalog` or
   `information_schema` alone is answered as before, and so is every query a BI tool sends when it connects.
+- **Two tables that swap names on your database are each synced again within seconds.** Under `sync: replication`,
+  one of the two could fail once and then wait 5 minutes before Mason synced it again, serving its old rows meanwhile.
+  `mason status` showed it as failed, with "its catch-up poll failed". Now Mason syncs each table again as the table of
+  its name, at once.
+- **A polled table renamed on your database is held, and no longer logs a failed poll first.** A poll that was reading
+  the table as it was renamed failed with "relation … does not exist". It showed in `mason logs --events` and on the
+  table's line until the next poll. Now Mason holds the table as soon as it sees the rename, as it always did after the
+  next poll.

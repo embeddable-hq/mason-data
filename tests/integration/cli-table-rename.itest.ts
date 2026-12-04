@@ -185,4 +185,4 @@ async function renamed(mode: Mode): Promise<void> {
 }
 
 test("sync: replication — a table renamed, moved to another schema or dropped on the database is held and said on its line, and caught up with every change made meanwhile once it is back; two tables that swap names are each synced as the table of its name", { skip: skip || (!logical && "IT_POSTGRES_URL's server has no wal_level = logical"), timeout: 900_000 }, () => renamed("replication"));
-test("sync: poll — a table renamed, moved to another schema or dropped on the database is held and said on its line, never failing every poll, and caught up once it is back; two tables that swap names are each synced as the table of its name", { skip: "quarantined: #1216", timeout: 900_000 }, () => renamed("poll 1s"));
+test("sync: poll — a table renamed, moved to another schema or dropped on the database is held and said on its line, never failing every poll, and caught up once it is back; two tables that swap names are each synced as the table of its name", { skip, timeout: 900_000 }, () => renamed("poll 1s"));
