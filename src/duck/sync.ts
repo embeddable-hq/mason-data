@@ -314,6 +314,10 @@ export function goneWords(t: Pick<AddedTable, "schema">, at: Place | null): stri
   return `it was ${at.schema === t.schema ? "renamed" : "moved to another schema"} on the database, and is ${at.schema}.${at.table} now`;
 }
 
+/** how many times a look at the tables' names is asked when its answer holds two states of the catalog
+ *  (`Sync.placesNow`): a rename committing between its two reads, which a new statement sees whole */
+const PLACES_ATTEMPTS = 3;
+
 /** the catch-up mark of a streamed table the stream carried under another name (`refuseStreamed`'s `renamed`), or a
  *  look found renamed away (`placesMoved`) */
 const RENAMED_WHY = "after it was renamed on the database";
@@ -2392,8 +2396,9 @@ export class Sync {
     // A REMOVED TABLE'S SYNC RUNNING NOW STOPS NOW (issue 1034), and one waiting in the queue never starts
     for (const s of removed) { this.removals.set(s, (this.removals.get(s) ?? 0) + 1); this.queued.delete(s); this.cutShort(s); }
     for (const t of tables) if (!this.states.has(t.source)) this.states.set(t.source, { source: t.source, phase: "waiting", rows: null, bytes: t.bytes, seconds: null, copiedAt: null, error: null });
-    // a failed copy whose table changed (its columns or key) is tried at once: the change may be its fix
-    const shape = (t: AddedTable): string => JSON.stringify([columnsKey(t.columns), t.key]);
+    // a failed copy or catch-up whose table changed (its columns or key, or another table at its name: issue 1241, two
+    // tables that swapped names have the same columns) is tried at once: the change may be its fix
+    const shape = (t: AddedTable): string => JSON.stringify([columnsKey(t.columns), t.key, t.oid ?? null]);
     for (const t of tables) { const b = before.get(t.source); if (b !== undefined && shape(b) !== shape(t)) this.retries.delete(t.source); }
     // the tables copied before are served at once, not after this start's first pass (its copies may take hours)
     const built = this.rebuildSchema().catch((e: unknown) => this.log(`the catalog could not be rebuilt (it is at the next pass): ${this.errorText(e)}`));
@@ -3004,13 +3009,15 @@ export class Sync {
       this.event({ kind: "synced", table: x.table, message: `synced by hand${by}: ${syncedText(x, "poll")}`, tookMs: x.ms });
     }
     // ITS COLUMNS CHANGED ON THE DATABASE (issue 977): read again, then the answer is what that made of it — read again
-    // whole with them, which mason wait waits for
-    const reshaped = polled.filter((t) => !found.some((f) => f.table === t.source) && this.reshaping.has(t.source));
+    // whole with them, which mason wait waits for. Or read again by the run while this sync waited (`setAgain`, issue
+    // 1241): answered from the table as it is now
+    const reshaped = polled.filter((t) => !found.some((f) => f.table === t.source) && (this.reshaping.has(t.source) || this.setAgain(t)));
     for (const t of reshaped) {
       await this.reshaping.get(t.source);
       const now = this.tables.get(t.source);
-      throw (now === undefined ? null : this.syncRefusal(now)) ??
-        new PollRefused("nothing_yet", `${t.source}'s columns changed on the database, and could not be read again yet (mason logs says why): mason sync ${t.source} again`);
+      throw (now === undefined ? null : this.syncRefusal(now)) ?? new PollRefused("nothing_yet", this.setAgain(t)
+        ? `${t.source}'s columns changed on the database while this sync waited, and were read again: mason sync ${t.source} again syncs it as it is now`
+        : `${t.source}'s columns changed on the database, and could not be read again yet (mason logs says why): mason sync ${t.source} again`);
     }
     const missing = polled.filter((t) => !found.some((f) => f.table === t.source));
     if (missing.length) throw new Error(`${missing.map((t) => t.source).join(", ")} has a numeric value wider than its synced DECIMAL column: it is read again whole at the next pass, and current once read`);
@@ -3168,6 +3175,11 @@ export class Sync {
    * EACH TABLE'S SHAPE AT ITS NAME NOW (`shapeSql`: null when the name is no table), AND WHERE ITS OID IS (`placeSql`,
    * issue 1199: a table renamed away keeps its oid), in ONE catalog query over the source already attached — or, given
    * `pg`, over that connection (a pass's replication check, before the source is attached). No lock, no row read.
+   *
+   * ONE STATE OF THE CATALOG, or none (issue 1216): `to_regclass` reads the catalog as it is now, and `pg_class` by oid
+   * as of the statement's snapshot, so a rename that commits between the two read the name as no table and the oid as
+   * still at that name. Such an answer could not tell, and was said as "renamed, and is public.ev now". It is asked
+   * again, as a new statement sees the commit on both sides, and one that keeps contradicting itself fails the check.
    */
   private async placesNow(w: DuckConnection | null, tables: readonly AddedTable[], pg?: PgConnection): Promise<Map<string, { shape: string | null; place: Place | null }>> {
     if (tables.length === 0) return new Map();
@@ -3175,9 +3187,15 @@ export class Sync {
     const oids = tables.map((t) => String(Math.trunc(t.oid ?? 0)));
     const sql = `SELECT s.i, ${shapeSql("to_regclass(s.n)")} AS shape, ${placeSql("s.o")} AS place ` +
       `FROM unnest(ARRAY[${names.join(", ")}]::text[], ARRAY[${oids.join(", ")}]::oid[]) WITH ORDINALITY AS s(n, o, i)`;
-    const rows = pg !== undefined ? (await pg.query(sql)).rows
-      : (await w!.runAndReadAll(`SELECT * FROM ${pq(sql)}`)).getRowsJS() as Array<[bigint | number | string, string | null, string | null]>;
-    return new Map(rows.map(([i, shape, place]) => [tables[Number(i) - 1]!.source, { shape: shape ?? null, place: placeOf(place ?? null) }]));
+    for (let attempt = 1; ; attempt++) {
+      const rows = pg !== undefined ? (await pg.query(sql)).rows
+        : (await w!.runAndReadAll(`SELECT * FROM ${pq(sql)}`)).getRowsJS() as Array<[bigint | number | string, string | null, string | null]>;
+      const out = new Map(rows.map(([i, shape, place]) => [tables[Number(i) - 1]!.source, { shape: shape ?? null, place: placeOf(place ?? null) }]));
+      // its name no table, and its oid still at its name: two states of the catalog in one answer
+      const torn = tables.filter((t) => { const p = out.get(t.source); return p?.shape === null && p.place?.schema === t.schema && p.place.table === t.table; });
+      if (torn.length === 0) return out;
+      if (attempt === PLACES_ATTEMPTS) throw new Error(`the database's catalog said ${torn.map((t) => t.source).join(", ")} both is and is not a table, ${PLACES_ATTEMPTS} times in a row (a rename committing as it was read): checked again at the next look`);
+    }
   }
 
   /**
@@ -3194,6 +3212,10 @@ export class Sync {
     const places = await this.placesNow(w, checked);
     const out: AddedTable[] = [];
     for (const t of tables) {
+      // ANOTHER TABLE TO THE RUN SINCE THE CALLER TOOK IT (issue 1241: a catch-up took a table, its name was swapped with
+      // another's and read again while it waited, and it failed below and backed off for 5 minutes): never polled as the
+      // caller took it, and planned again from the table as the run has it now (`setAgain`)
+      if (this.tables.has(t.source) && this.tables.get(t.source)!.oid !== t.oid) continue;
       const p = places.get(t.source), shape = p?.shape;
       // ITS NAME IS NO TABLE NOW (issue 1199): renamed, moved to another schema or dropped. Never read by that name (its
       // poll failed with the engine's error at every interval): its catalog is read again, as a column change is, and
@@ -3210,7 +3232,8 @@ export class Sync {
       // each column its copy holds, by identity: a name now another column's (a swap, issue 1073) is not that column
       const held = this.movedFrom(this.asCopied(t), shape);
       if (!strict && held.length === 0) { out.push(t); continue; }
-      if (read) continue;
+      // read again now, or read again since the caller took it (`setAgain`): planned again from the table as it is now
+      if (read || this.setAgain(t)) continue;
       // read again for this shape already, and the run's tables still do not have it: the sources file cannot take it
       throw new Error(`${t.source}'s columns changed on the database (${shapeColumns(shape).join(", ")}), and its synced data holds ${held.length ? `${held.join(", ")}, which it no longer has as they were` : "others"}: ` +
         "the sources file cannot be read against them as it is (mason status says why), so the synced data serves as it was");
@@ -3272,20 +3295,31 @@ export class Sync {
   }
 
   /**
-   * AFTER A WHOLE READ FAILED, ITS TABLE'S SHAPE NOW (issue 977): a column dropped, renamed or retyped on the database
-   * while it was read fails every attempt that names the old columns, so a shape that differs is read again
-   * (`columnsChanged`), and the run's tables set again re-plan it — copied with its columns now, or polled again when
-   * they are its copy's. A check that fails is said, and made again after its next attempt fails.
+   * AFTER A READ FAILED, ITS TABLE'S SHAPE NOW (issue 977): a column dropped, renamed or retyped on the database while it
+   * was read fails every attempt that names the old columns, so a shape that differs is read again (`columnsChanged`),
+   * and the run's tables set again re-plan it — copied with its columns now, or polled again when they are its copy's.
+   * A check that fails is said, and made again after its next attempt fails.
+   *
+   * Answers whether the table CHANGED UNDER THE READ, so its failure is the change's and no failure of its own (issues
+   * 1216, 1241: a poll that met a table renamed between its check and its read logged `poll_failed`, and a catch-up
+   * that met two tables' swapped names failed and backed off for 5 minutes, serving stale data): true when this check
+   * started its table's catalog read again, or the run had set it again already (`setAgain`). The caller then says the
+   * error in the log alone, records no failure and backs nothing off; the change is said where it is found. False when
+   * nothing new explains it (the same shape, a change read again before, a check that failed): a failure, as ever, so
+   * a table that fails for good still says so.
    */
-  private async reshapeAfterFailure(w: DuckConnection, t: AddedTable): Promise<void> {
-    if (t.shape === undefined || this.onColumnsChanged === undefined || this.stopped) return;
+  private async reshapeAfterFailure(w: DuckConnection, t: AddedTable): Promise<boolean> {
+    if (this.setAgain(t)) return true;
+    if (t.shape === undefined || this.onColumnsChanged === undefined || this.stopped) return false;
     try {
       const p = (await this.placesNow(w, [t])).get(t.source);
       // its name no table now (issue 1199: renamed while it was read): read again, and held by its entry until it is back
-      if (nameGone(t.oid, p?.shape)) this.columnsChanged(t, null, p?.place ?? null);
-      else if (p !== undefined && p.shape !== null && p.shape !== t.shape) this.columnsChanged(t, p.shape);
+      if (nameGone(t.oid, p?.shape)) return this.columnsChanged(t, null, p?.place ?? null);
+      if (p !== undefined && p.shape !== null && p.shape !== t.shape) return this.columnsChanged(t, p.shape);
+      return false;
     } catch (e) {
       this.log(`${t.source}: its columns could not be checked after its sync failed (checked again after its next attempt): ${this.errorText(e)}`);
+      return false;
     }
   }
 
@@ -3505,6 +3539,17 @@ export class Sync {
   private needsCopy(t: AddedTable): boolean {
     // the one decision, src/duck/reread.ts's, which `mason upgrade --check` applies to a running Mason's facts too
     return wholeRead({ phase: this.states.get(t.source)?.phase, watermark: this.snapshots.has(t.source), copiedAs: this.copiedAs.get(t.source), retired: this.retired.get(t.source) }, t.columns) !== null;
+  }
+
+  /**
+   * WHETHER THE RUN HAS SET THIS TABLE AGAIN SINCE THE CALLER TOOK IT (issues 1216, 1241): its catalog read again, so the
+   * run's table has another oid or shape than `t`. A read planned from `t` is stale: never made, never said as a failure,
+   * and planned again from the table as the run has it now. The one test of it, which `shapeGate`, a catch-up and a
+   * sync by hand ask.
+   */
+  private setAgain(t: AddedTable): boolean {
+    const now = this.tables.get(t.source);
+    return now !== undefined && (now.oid !== t.oid || now.shape !== t.shape);
   }
 
   /**
@@ -5274,6 +5319,12 @@ export class Sync {
           this.event({ kind: "sync_stopped", table: t.source, message: m });
           continue;
         }
+        // ITS TABLE CHANGED UNDER ITS READ (issue 1216: renamed between its check of the name and its read, which failed
+        // with "does not exist"): the change's, said where it is found, and held or read again — never a poll failed
+        if (!(e instanceof KeyNotHeld) && await this.onWriter(() => this.reshapeAfterFailure(this.writerLane.conn, t))) {
+          this.log(`${t.source}: its poll stopped: its table changed on the database under its read, so it is planned again from the table as it is now (no failure): ${this.errorText(e)}`);
+          continue;
+        }
         // tried again after its interval (an `off` table whose sync changed: after the sync's), never at every pass
         const s = this.syncOf(t);
         this.due.set(t.source, Date.now() + (s.mode === "poll" ? s.seconds * 1000 : this.intervalMs));
@@ -5480,14 +5531,19 @@ export class Sync {
       if (e instanceof Stopping) { this.log(`catch-up of ${t.source} stopped: Mason is stopping (rolled back; it is caught up by one poll at the next start)`); return null; }
       // removed meanwhile (`cutShort`): rolled back, and dropped as its rebuild ends — never a failure or a back-off
       if (this.cutting.has(t.source)) { this.log(`catch-up of ${t.source} stopped: it is no longer added (rolled back)`); return null; }
+      // ITS TABLE CHANGED UNDER ITS READ (issue 1199: renamed between its check of the name and its read; issue 1241: its
+      // name swapped with another table's): checked first, and a change read again, which holds it by its entry while its
+      // name is no table, or syncs it again whole. The change's, never a failure backed off: it is planned again at once
+      if (!(e instanceof KeyNotHeld) && await this.reshapeAfterFailure(this.rebuilder.conn, t)) {
+        this.log(`catch-up of ${t.source} stopped: its table changed on the database under its read, so it is planned again from the table as it is now (no failure): ${this.errorText(e)}`);
+        return null;
+      }
       await failed("its catch-up poll failed", e);
-      // ITS TABLE CHANGED UNDER ITS READ (issue 1199: renamed between its check of the name and its read): checked again,
-      // and a change read again, which holds it by its entry while its name is no table
-      if (!(e instanceof KeyNotHeld)) await this.reshapeAfterFailure(this.rebuilder.conn, t);
       return null;
     }
-    // its columns changed on the database: they are read again, and it is copied with them once they are (`work`)
-    if (found.length === 0 && this.reshaping.has(t.source)) { this.catchingUp = null; await release(); return null; }
+    // its columns changed on the database: they are read again, and it is copied with them once they are (`work`); or
+    // the run read them again since it took the table (`setAgain`): planned again from the table as it is now
+    if (found.length === 0 && (this.reshaping.has(t.source) || this.setAgain(t))) { this.catchingUp = null; await release(); return null; }
     // a numeric wider than its copy: the poll said so, and the table is copied again (and caught up after that copy)
     if (found.length === 0) { this.catchingUp = null; await release(); return "copy again"; }
     this.polledNow(t, found[0]!.ms);
@@ -5597,7 +5653,7 @@ export class Sync {
     const into: IntoSide = { table: `${t.table}${SIDE_SUFFIX}`, watermark };
     const found = await this.poll(this.rebuilder, [t], { into });
     const f = found[0];
-    if (f === undefined) return this.reshaping.has(t.source) ? "columns changed" : "copy again";
+    if (f === undefined) return this.reshaping.has(t.source) || this.setAgain(t) ? "columns changed" : "copy again";
     if (into.done === undefined) throw new Error(`the catch-up of ${t.source}'s side table recorded no snapshot (Mason bug: report it, with mason logs)`);
     this.polledNow(t, f.ms);
     return { ...into.done, rows: f.rows, changed: f.added + f.updated + f.deleted, ms: Date.now() - started, holding, mark, covered };
