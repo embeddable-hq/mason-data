@@ -3012,7 +3012,7 @@ export class Sync {
       await this.reshaping.get(t.source);
       const now = this.tables.get(t.source);
       throw (now === undefined ? null : this.syncRefusal(now)) ?? new PollRefused("nothing_yet", this.setAgain(t)
-        ? `${t.source} changed on the database while this sync waited, and was read again: mason sync ${t.source} again syncs it as it is now`
+        ? `${t.source}'s columns changed on the database while this sync waited, and were read again: mason sync ${t.source} again syncs it as it is now`
         : `${t.source}'s columns changed on the database, and could not be read again yet (mason logs says why): mason sync ${t.source} again`);
     }
     const missing = polled.filter((t) => !found.some((f) => f.table === t.source));
