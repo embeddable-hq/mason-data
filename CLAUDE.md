@@ -276,9 +276,9 @@ library) is MIT, with its own `LICENSE`. Anything that runs Mason is Apache-2.0.
 
 ## Git workflow
 
-**A comment Claude writes on GitHub says so in its first line**, such as `### From Claude (Opus 5.5)`. That covers every
-issue comment, PR comment, review, inline comment and reply. GitHub shows it as written by the account that posted it,
-and a reader must never take Claude's words for that person's.
+**A comment Claude writes on GitHub says so in its first line**, as `### From Claude (<the model that wrote it>)`, such
+as `### From Claude (Opus 5.5)`. That covers every issue comment, PR comment, review, inline comment and reply. GitHub
+shows it as written by the account that posted it, and a reader must never take Claude's words for that person's.
 
 **Release notes are for the team running Mason**: what to do before upgrading, what changes, what was wrong and is now
 right. They never say what was implemented (`release-notes/README.md`). How a release is made is in the coordinate

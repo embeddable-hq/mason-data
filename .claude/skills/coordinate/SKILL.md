@@ -98,11 +98,8 @@ A release-notes PR's branch is `notes/v<version>`, never under `release/`, which
   the line's newest tag, refuses a line with no tag, and never moves a branch that exists. Once a line has its branch,
   its patches are released from the branch only: `main`'s release run refuses that line's versions, before it tags,
   and names the branch. No release step is done by hand.
-- Right after the PR that added that workflow merges, run it with the line `0.20`. If GitHub refuses the workflow's
-  token, the run names the rule. Then ask the owner for the deploy key that the README's "The ruleset on
-  `release/*`" describes, saved in the environment `release-branches`, and run it again once the secret is set.
 - A fix needed on both lines merges to `main`, then is cherry-picked to the branch in its own PR.
-- A security fix also goes to the previous line (`0.19.x`), as a release merged to its `release/0.<minor>` branch.
+- A security fix also goes to the previous line, as a release merged to its `release/0.<minor>` branch.
 - Every `release/*` branch needs a ruleset like `main`'s (PR only, the required checks, no force-push, no deletion),
   because a push to one publishes. The owner sets it up. Never copy a branch's release notes to `main`.
 
