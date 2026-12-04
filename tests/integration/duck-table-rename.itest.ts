@@ -12,6 +12,14 @@
  * of its chunks by construction, never by its size. With the table cut to 50 rows, it lands in the first sync's catch-up
  * poll instead, and the test still passes.
  *
+ * A TABLE CHANGED UNDER A READ IS THE CHANGE'S, NEVER A FAILURE (issues 1216, 1241). A poll whose read met its table
+ * renamed after the poll checked its name failed with "does not exist", said as `poll_failed`. And a catch-up that took
+ * a table before its name was swapped with another's, and read again, failed against the table as the run had read it
+ * again, and was backed off for 5 minutes, so the table served stale data for that time. The rename lands inside the
+ * poll's read by a lock the test holds, never by timing. The catch-up's stale table is the one it took, handed to it
+ * after the run has read the swap again: the window a real catch-up waits in (a writer's turn, a read of the source's
+ * locks) cannot be held from outside.
+ *
  * What it needs: IT_POSTGRES_URL (`wal_level = logical` for the streamed test), psql on PATH, and DuckDB's postgres
  * extension. It writes only inside databases it creates, `it_trename_<random>_*`, and drops them and its slots at the end.
  */
@@ -22,7 +30,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { DuckStore } from "../../src/duck/store.ts";
-import { Sync } from "../../src/duck/sync.ts";
+import { Sync, type AddedTable } from "../../src/duck/sync.ts";
+import type { SyncEventInput } from "../../src/duck/events.ts";
 import { connectSource, parseSource, readTables, type Source, type SourceTable } from "../../src/cli/preflight.ts";
 import { rereadSources, type ProjectSource, type RunSources, type SourceFile } from "../../src/cli/sources.ts";
 import { heldCopy } from "./held-copy.ts";
@@ -141,3 +150,112 @@ async function renamedDuringFirstSync(mode: "poll" | "replication"): Promise<voi
 
 test("a table renamed while its first sync is polled: held by its entry while it is away, never backed off, and synced with every change once it is back", { skip, timeout: 600_000 }, () => renamedDuringFirstSync("poll"));
 test("a table renamed while its first sync is streamed: held by its entry while it is away, never backed off, and synced with every change once it is back", { skip: skip || (!logical && "IT_POSTGRES_URL's server has no wal_level = logical"), timeout: 600_000 }, () => renamedDuringFirstSync("replication"));
+
+/** the Sync's own parts a test drives where no outside step reaches the window (issue 1241: a catch-up holding a table
+ *  taken before the run read its catalog again) */
+interface SyncParts {
+  tables: Map<string, AddedTable>;
+  behind: Map<string, { why: string }>;
+  retries: Map<string, { failures: number; at: number }>;
+  reshapedTo: Map<string, string>;
+  queued: Map<string, unknown>;
+  rebuilding: Promise<void> | null;
+  running: Promise<void> | null;
+  onWriter<T>(f: () => Promise<T>): Promise<T>;
+  attach(): Promise<void>;
+  detach(): Promise<void>;
+  catchUp(t: AddedTable): Promise<"copy again" | null>;
+  pollScheduled(kept: readonly AddedTable[]): Promise<boolean>;
+}
+
+/** a database of its own, its tables made, and a Sync of the given tables at `poll <seconds>s`, its events and lines kept */
+async function syncOver(name: string, sql: string, names: readonly string[], seconds: number) {
+  const db = `${tag}_${name}`;
+  const url = (() => { const u = new URL(adminUrl!); u.pathname = `/${db}`; return u.toString(); })();
+  psql(adminUrl!, `CREATE DATABASE ${db}`);
+  psql(url, sql);
+  const parsed = parseSource(url);
+  if ("problem" in parsed) throw new Error(parsed.problem);
+  const source = parsed.source;
+  const logged: string[] = [];
+  const events: SyncEventInput[] = [];
+  const store = await DuckStore.open(path.join(dir, `${name}.db`), (l) => logged.push(l));
+  let sync: Sync | null = null;
+  const read = runOf(source, url, names, { mode: "poll", every: `${seconds}s`, seconds });
+  sync = new Sync(store, source, source.database, (l) => { logged.push(l); if (process.env.IT_DEBUG) console.error(`${new Date().toISOString()} ${l.slice(0, 300)}`); }, seconds * 1000, "poll", null,
+    { onColumnsChanged: () => read(sync!), onHeldLook: async () => { await read(sync!); return true; }, onEvent: (e) => { events.push(e); } });
+  const reader = await store.instance.connect();
+  const served = async (t: string): Promise<string> => {
+    try { return JSON.stringify((await reader.runAndReadAll(`SELECT count(*), sum(id), string_agg(v, ',' ORDER BY id) FROM public.${t}`)).getRowsJS()[0]!.map(String)); }
+    catch (e) { if (e instanceof Error) return e.message; throw e; }
+  };
+  const sourceNow = (t: string): string => JSON.stringify(psql(url, `SELECT count(*), sum(id), string_agg(v, ',' ORDER BY id) FROM ${t}`).split("\t"));
+  const line = (t: string): string => sync!.state().find((s) => s.source === `public.${t}`)?.error ?? "";
+  const close = async (): Promise<void> => { reader.closeSync(); await sync!.stop(); await store.close(); };
+  return { url, sync, read, logged, events, served, sourceNow, line, close };
+}
+
+test("a poll whose read meets its table renamed after its name was checked is held, never a failed poll (issue 1216)", { skip, timeout: 600_000 }, async () => {
+  const r = await syncOver("underpoll", "CREATE TABLE ev (id int PRIMARY KEY, v text); INSERT INTO ev SELECT g, 'ev' || g FROM generate_series(1, 5) g", ["ev"], 1);
+  // the rename, made and not committed: the poll checks the name (the catalog's committed rows) and its read then waits
+  // on the rename's lock, which ends in the rename's commit
+  const renaming = spawn("psql", ["-X", "-q", "-v", "ON_ERROR_STOP=1", r.url], { stdio: ["pipe", "ignore", "pipe"] });
+  let err = "";
+  renaming.stderr.setEncoding("utf8").on("data", (d: string) => { err += d; });
+  const renamed = new Promise<void>((resolve, reject) => renaming.on("close", (code) => code === 0 ? resolve() : reject(new Error(`psql: ${err.trim()}`))));
+  try {
+    await r.sync.open();
+    await r.read(r.sync);
+    r.sync.start();
+    await until("ev synced and polled", async () => r.line("ev") === "" && await r.served("ev") === r.sourceNow("ev") && r.events.some((e) => e.kind === "polled" && e.table === "public.ev"), r.logged);
+    renaming.stdin.write("BEGIN; ALTER TABLE ev RENAME TO ev_away; INSERT INTO ev_away VALUES (100, 'while away');\n");
+    await waitingOnLock(r.url);
+    renaming.stdin.end("COMMIT;\n");
+    await renamed;
+    await until("ev held, said on its line", () => /^public\.ev is not synced: app\.yml: tables\.ev: \S+ has no table public\.ev this user can read/.test(r.line("ev")), r.logged);
+    assert.deepEqual(r.events.filter((e) => e.kind === "poll_failed"), [], `the poll that met the rename is no failed poll:\n${r.logged.join("\n")}`);
+    assert.ok(r.logged.some((l) => /^public\.ev: its poll stopped: its table changed on the database under its read, .*does not exist/s.test(l)), `the poll that met the rename says why in the log:\n${r.logged.join("\n")}`);
+    // back under its name: caught up, the change made while away in it
+    psql(r.url, "ALTER TABLE ev_away RENAME TO ev");
+    await until("ev caught up once back", async () => r.line("ev") === "" && await r.served("ev") === r.sourceNow("ev"), r.logged);
+  } finally {
+    if (renaming.exitCode === null) renaming.kill();
+    await r.close();
+  }
+});
+
+test("a catch-up that took a table before its name was swapped with another's and read again is planned again, never failed or backed off (issue 1241)", { skip, timeout: 600_000 }, async () => {
+  const r = await syncOver("swapped", "CREATE TABLE sa (id int PRIMARY KEY, v text); INSERT INTO sa SELECT g, 'sa' || g FROM generate_series(1, 3) g; " +
+    "CREATE TABLE sb (id int PRIMARY KEY, v text); INSERT INTO sb SELECT g, 'sb' || g FROM generate_series(1, 4) g", ["sa", "sb"], 3600);
+  const parts = r.sync as unknown as SyncParts;
+  // nothing of the run's own in flight: a pass, or a rebuild on the connection the catch-up reads on
+  const settled = (): boolean => parts.running === null && parts.rebuilding === null && parts.queued.size === 0;
+  try {
+    await r.sync.open();
+    await r.read(r.sync);
+    r.sync.start();
+    await until("sa and sb synced", async () => r.line("sa") === "" && r.line("sb") === "" && await r.served("sa") === r.sourceNow("sa") && await r.served("sb") === r.sourceNow("sb") && settled(), r.logged);
+    // the table a catch-up takes, as the run has it before the swap
+    const taken = parts.tables.get("public.sb")!;
+    psql(r.url, "BEGIN; ALTER TABLE sa RENAME TO s_tmp; ALTER TABLE sb RENAME TO sa; ALTER TABLE s_tmp RENAME TO sb; COMMIT; INSERT INTO sb VALUES (50, 'sb after the swap')");
+    // the run finds sb is another table now, and reads it again (a sync by hand checks it first), then syncs it whole
+    await assert.rejects(r.sync.pollNow(["public.sb"]), /public\.sb is being read again whole/);
+    assert.notEqual(parts.tables.get("public.sb")!.oid, taken.oid, "the run took the other table as public.sb");
+    await until("sa and sb synced again whole, as the tables of their names", async () => r.line("sa") === "" && r.line("sb") === "" && await r.served("sa") === r.sourceNow("sa") && await r.served("sb") === r.sourceNow("sb") && settled(), r.logged);
+    // a catch-up and a scheduled poll that took the table before the swap, as one that waited out the read again: the
+    // shape now read again already (the whole sync's own poll since forgot it), and the run's table that shape's
+    // (issue 1241's state). Planned again from the table as it is now
+    parts.reshapedTo.set("public.sb", parts.tables.get("public.sb")!.shape!);
+    parts.behind.set("public.sb", { why: "the test's" });
+    await parts.onWriter(() => parts.attach());
+    try {
+      assert.equal(await parts.catchUp(taken), null);
+      assert.equal(await parts.pollScheduled([taken]), true);
+    } finally { await parts.onWriter(() => parts.detach()); }
+    parts.behind.delete("public.sb");
+    assert.deepEqual(r.events.filter((e) => e.table === "public.sb" && /_failed$/.test(e.kind)), [], `no failure of public.sb:\n${r.logged.join("\n")}`);
+    assert.equal(parts.retries.get("public.sb"), undefined, `public.sb is not backed off:\n${r.logged.join("\n")}`);
+    assert.equal(r.line("sb"), "", "public.sb says no error");
+    assert.equal(await r.served("sb"), r.sourceNow("sb"));
+  } finally { await r.close(); }
+});

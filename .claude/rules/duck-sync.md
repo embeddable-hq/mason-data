@@ -128,6 +128,15 @@ paths:
   its oid is now), and the run holds its ENTRY, as one entry's problem is held (issue 1074, the bullet above): said on
   its line, looked at again on its schedule, let go and caught up by one poll once its name is a table again. One hold,
   one look: never a second mechanism. A rename, a move and a drop are held under polling and under replication.
+  **A poll or a catch-up whose read fails asks first whether its table changed under it** (`reshapeAfterFailure`; issues
+  1216, 1241: a poll whose read met a rename made after its check logged `poll_failed` 42P01, and a catch-up that took
+  a table, then met its name swapped with another's and read again, failed and backed off 5 minutes, serving stale
+  data; a whole read still fails, then checks). A change new to
+  the run, or a table the run has set again since the read took it (`setAgain`: another oid or shape), is the change's:
+  said in the log, never a failure, an error on its line or a back-off, and planned again from the table as it is now.
+  `shapeGate` never polls a table the run has taken as another oid since. A table whose oid changed has its back-off
+  cleared, as a column change does (`setTables`). DETECTOR: `tests/integration/duck-table-rename.itest.ts` "issue 1216",
+  "issue 1241".
   **A replicated table's name is looked at on a schedule, never only when a pass is kicked** (issue 1208: a DROP, a
   CREATE or a RENAME sends the stream no change, so a table dropped and made again under its name stayed `synced` with
   its old rows, and the new table's rows never arrived): `lookAtPlaces`, ONE `placesNow` query for every replicated
