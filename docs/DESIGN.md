@@ -1078,8 +1078,9 @@ something, now reads the row ids instead (`keyedRowids`). It writes the keys as 
 table below `covered` and of the table past it. Then it deletes those row ids, written as constants. Every other batch
 joins as before. The owner chose this narrow form from the measurement on issue 1157:
 
-- At 100 M rows, cold, a batch of 1 to 50 keys took 0.08–0.16 s through the side table where the join took 1.2–1.5 s.
-  It read 22–69 MiB where the join read 1.65–1.8 GiB.
+- At 100 M uuid rows, cold, a write of 1 to 50 keys took 61–227 ms through the side table where the join took about
+  1.2 s. It read 1–114 MiB where the join read 1.6 GiB. Warm at 10 M rows, where the whole key column is already in
+  memory, a write of 10 or 50 keys was 7–27 ms slower than the join.
 - Past 50 keys it was 1.2 to 3.3 times slower than the join. DuckDB pushes a join's keys into a scan as a list only
   up to `dynamic_or_filter_threshold` (50). Past it only a range and a bloom filter, and random keys cover the whole
   range, so the whole side table is read. That setting is GLOBAL, so it is left alone: it would change every query's
@@ -1087,7 +1088,23 @@ joins as before. The owner chose this narrow form from the measurement on issue 
 - A busy table's batches are large, so this helps quiet tables and small polls. A large stream batch spends most of its
   time filling its VALUES, not in the delete.
 - The two-step form keeps every write free of a join filter on a row id (issue 1161): each scan is filtered by a list of
-  constants. Its second step is the same at any DuckDB setting.
+  constants. DuckDB may plan such a list as a hash join of its constants, but it pushes no join filter into the
+  table's scan. Its second step is the same at any DuckDB setting.
+
+A constant is compared only where the engine holds it equal to a key the batch stages, both ways, by the join's own
+equality. The review of the PR found why. A key is written as its text cast back to its type, and a timestamptz's text
+is written in the session's zone, whose offset the engine writes in whole minutes. In Dublin in 1900 the offset was
+-00:25:21, so each constant was another instant, 21 seconds off. The old rows were kept beside the new ones, and three
+other rows were deleted. A BC value outside UTC is the same. So the read that finds the row ids also checks the
+constants against the staged keys, and a batch that fails the check joins. A text that does not cast back is NULL
+(`TRY_CAST`) and fails the check too.
+
+Only a side table over the table's key now is searched. A table's key can move to another column without a whole sync
+(a `key:` in the sources file, or the database's primary key moved, with the columns unchanged). The review found its
+side table, over the old column, searched with the new column's values: the old rows were never deleted, or the cast
+failed and nothing was written. So the ledger's `key_column` is set at the swap that puts a side table in place, never
+at a build's beginning, and a write searches the side table only when that column is the key. Such a side table still
+routes a lookup by its own column, and is due a build over the key at once.
 
 It raises the stake of the invariant. A missed `lowerCovered` no longer only makes a lookup miss a row. It leaves two
 rows of one key, the old one never deleted, until the table is synced again whole. The PR's numbers, measured on its

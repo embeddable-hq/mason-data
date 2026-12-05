@@ -42,10 +42,11 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
   set `MASON_CLOUD_URL` to the address the service names, and log in there. Before, it said to run `mason login`.
   `mason deploy` now also stops at a 421 to the question it asks before it sends, so nothing is sent. And a 421 to the
   deploy itself no longer sends your project a second time.
-- **A small change to a large table with a random key, such as a UUID, is applied faster.** When a poll or the stream
-  writes 50 rows or fewer of such a table, Mason finds the synced rows they replace in the sorted list of the table's
-  keys, which it keeps for lookups by key. It no longer reads the table's whole key column for them. Larger changes
-  are applied as before. You don't need to do anything.
+- **A small change to a large table is applied faster when Mason keeps a sorted list of the table's keys.** Mason
+  keeps one for lookups by key on a table whose key values are spread through it, such as a random UUID. When a poll
+  or the stream writes 50 rows or fewer of such a table, Mason finds the synced rows they replace in that list. It no
+  longer reads the table's whole key column for them. Larger changes are applied as before. You don't need to do
+  anything.
 
 ## What was wrong and is now right
 

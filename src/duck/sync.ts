@@ -582,7 +582,8 @@ export interface KeyedRoute { source: string; keys: number }
  * A TABLE WITH A SIDE TABLE (`route`), a key of one column and at most `KEYED_DELETE_KEYS` keys: the rows are found
  * through the side table and deleted by their row ids, written as constants (`keyedRowids`; issue 1157). Its caller
  * lowered what the side table covers before any write of its transaction added a row (`lowerCovered`), or a row of a
- * key would be left beside its new one. A side table that covers nothing, or more keys, join as above.
+ * key would be left beside its new one. A side table that covers nothing or is over another column than the key, more
+ * keys, or a key its constant does not equal exactly, join as above.
  */
 async function deleteKeys(w: DuckConnection, t: Pick<AddedTable, "key">, target: string, relation: string, named: readonly string[], route: KeyedRoute | null = null): Promise<number> {
   if (t.key.length === 0) return 0;
@@ -2121,11 +2122,15 @@ export class Sync {
     if (this.lookupRows.has(source) || !this.lookupViews.has(source)) this.enqueue(source, { kind: "lookup" });
   }
 
-  /** whether a table's lookup by key is due a build (`checkCompaction`, on its connection): its side table's tail past
-   *  its share (`lookupTail`), or a table without one not measured since `LOOKUP_REMEASURE_MS` */
+  /** whether a table's lookup by key is due a build (`checkCompaction`, on its connection): its side table over another
+   *  column than the key, its tail past its share (`lookupTail`), or a table without one not measured since
+   *  `LOOKUP_REMEASURE_MS` */
   private async lookupDue(c: DuckConnection, t: AddedTable, rows: number): Promise<boolean> {
     if (!this.lookupable(t) || this.queued.has(t.source) || this.rebuildingNow?.source === t.source) return false;
-    if (this.lookupBuilt.has(t.source)) return (await lookupTail(c, t.source, targetOf(t.source), rows, this.lookupOptions.tailShare))?.due ?? true;
+    // one over another column than the key (the key moved since its build) is due at once: no write by key searches it
+    const built = this.lookupBuilt.get(t.source);
+    if (built !== undefined && built !== t.key[0]) return true;
+    if (built !== undefined) return (await lookupTail(c, t.source, targetOf(t.source), rows, this.lookupOptions.tailShare))?.due ?? true;
     if (this.lookupRows.has(t.source)) return true;
     const measured = this.lookupViews.get(t.source)?.measuredAt ?? null;
     return measured === null || Date.parse(measured) + LOOKUP_REMEASURE_MS <= Date.now();
@@ -2176,7 +2181,7 @@ export class Sync {
       open = false;
       const seconds = (Date.now() - started) / 1000;
       const covered = await this.onWriter(async () => {
-        const v = await swapBuilt(w, source, { seconds, entries, spread });
+        const v = await swapBuilt(w, source, { column, seconds, entries, spread });
         if (v !== null) this.lookupBuilt.set(source, column);
         return v;
       });

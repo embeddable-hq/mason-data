@@ -38,6 +38,13 @@
  * here and from the tail, never by a scan of the key column. So `covered` decides what a write deletes, not only what a
  * lookup finds: a write that adds rows without lowering it first leaves two rows of one key once a later write
  * replaces one of them, until the table is synced again whole.
+ *
+ * WHICH COLUMN THE SIDE TABLE HOLDS is the ledger's `key_column`, set at the swap that put the side table in place
+ * (`swapBuilt`), never at a build's beginning: until its swap the side table is the one built before, over the column
+ * built before. A table's key can move to another column without a whole sync (a sources file's `key:`, or the
+ * database's primary key moved, the columns unchanged). Its side table then still holds the old column's values, true
+ * of that column: a lookup by it is still routed (src/duck/sync.ts `lookupBuilt`), but no write by key searches it, and
+ * it is due a build over the key (`lookupDue`).
  */
 import type { DuckConnection } from "./executor.ts";
 import type { TreeValue } from "./pgtree.ts";
@@ -135,35 +142,54 @@ export async function lowerCovered(w: Pick<DuckConnection, "run" | "runAndReadAl
 }
 
 /** THE MOST DISTINCT KEYS A WRITE BY KEY FINDS THROUGH THE SIDE TABLE (issue 1157; docs/DESIGN.md "A lookup by
- *  key"). Up to 50 keys, a batch's delete read 22–69 MiB through it at 100 M rows, where its join read 1.65–1.8 GiB
- *  of keys. Past it the side table cost more than the join: DuckDB's engine pushes a join's keys into a scan as a list
- *  only up to its `dynamic_or_filter_threshold` (50). So past it a write by key joins, as it always did */
+ *  key"). At 100 M uuid rows, cold, a write of 1 to 50 keys through it took 61–227 ms and read 1–114 MiB, where the
+ *  join took about 1.2 s and read 1.6 GiB of keys. Past 50 the issue's measurement found the side table cost more than
+ *  the join: DuckDB's engine pushes a join's keys into a scan as a list only up to its `dynamic_or_filter_threshold`
+ *  (50). So past it a write by key joins, as it always did */
 export const KEYED_DELETE_KEYS = 50;
 
 /**
  * THE ROWS A WRITE BY KEY REPLACES, FOUND THROUGH THE SIDE TABLE (issue 1157), in the write's transaction on `w`, before
  * it adds any row: the row ids of `relation`'s keys (a table or a parenthesised SELECT, its key column named `named`).
  * Below `covered` they are read from the side table, and at and past it from the table itself (the tail: the rows
- * written since the build, and this transaction's own). Both reads write the keys as constants, never a join, so the
- * engine filters each scan by a list of values (no join filter is pushed into a scan of the table written, the class of
- * issue 1161). An entry below `covered` may name a deleted row (the module's header), which a delete by row id skips.
- * So the ids hold every row of those keys, by the module's invariant, which every write that adds rows keeps by
- * lowering `covered` first (`lowerCovered`): a write that skips it would leave a row of a key undeleted beside its new
- * one. Answers null where the table's side table covers nothing, or its keys are more than `KEYED_DELETE_KEYS`: the
- * caller joins instead.
+ * written since the build, and this transaction's own). Both reads write the keys as constants, so the engine filters
+ * each scan by a list of values. No join filter on a row id or a key is pushed into a scan of the table written (the
+ * class of issue 1161), though DuckDB may plan a list of constants as a hash join of them. An entry below `covered` may
+ * name a deleted row (the module's header), which a delete by row id skips. So the ids hold every row of those keys,
+ * by the module's invariant, which every write that adds rows keeps by lowering `covered` first (`lowerCovered`): a
+ * write that skips it would leave a row of a key undeleted beside its new one.
+ *
+ * A KEY WRITTEN AS A CONSTANT IS COMPARED ONLY WHERE THE ENGINE HOLDS IT EQUAL TO A KEY STAGED, both ways: each key
+ * the batch stages equals a constant, and each constant equals a key it stages, by the engine's own equality, the
+ * join's. A key is written as its text cast back to the side table's type, and a text need not cast back to the same
+ * value: a timestamptz is written in the session's zone, whose offset the engine writes in whole minutes (Dublin's
+ * -00:25:21 of 1900 came back 21 seconds off, and another row of the table was deleted in its place), and a BC one
+ * outside UTC. A text that does not cast at all is NULL (`TRY_CAST`) and equals nothing. So whatever the type, a
+ * constant that is not exactly a key staged is never compared: the read answers its mark (-1, no row id) and the
+ * write joins.
+ *
+ * Answers null where the side table is not over `column` (the table's key moved since its build), covers nothing, the
+ * keys are more than `KEYED_DELETE_KEYS`, or a key is not written exactly: the caller joins instead.
  */
 export async function keyedRowids(w: Pick<DuckConnection, "runAndReadAll">, source: string, target: string, column: string, relation: string, named: string): Promise<bigint[] | null> {
-  // `covered` and the key's type, as the side table holds it (built from the table's own column)
-  const r = (await w.runAndReadAll(`SELECT l.covered, (SELECT typeof(s.k) FROM ${sideTableOf(source)} AS s LIMIT 1) FROM ${lookupLedger()} AS l WHERE l.source = $1 AND l.built_at IS NOT NULL`,
-    [source])).getRowsJS()[0] as [bigint, string | null] | undefined;
+  // `covered` and the key's type, as the side table holds it (built from the table's own column), only while the side
+  // table is over the table's key now
+  const r = (await w.runAndReadAll(`SELECT l.covered, (SELECT typeof(s.k) FROM ${sideTableOf(source)} AS s LIMIT 1) FROM ${lookupLedger()} AS l ` +
+    `WHERE l.source = $1 AND l.key_column = $2 AND l.built_at IS NOT NULL`, [source, column])).getRowsJS()[0] as [bigint, string | null] | undefined;
   if (r === undefined || r[0] <= 0n || r[1] === null) return null;
   const [covered, type] = r;
-  const keys = (await w.runAndReadAll(`SELECT DISTINCT k.${ident(named)}::VARCHAR FROM ${relation} AS k WHERE k.${ident(named)} IS NOT NULL`)).getRowsJS().map((x) => String(x[0]));
+  const k = ident(named);
+  const keys = (await w.runAndReadAll(`SELECT DISTINCT k.${k}::VARCHAR FROM ${relation} AS k WHERE k.${k} IS NOT NULL`)).getRowsJS().map((x) => String(x[0]));
   if (keys.length > KEYED_DELETE_KEYS) return null;
   if (keys.length === 0) return [];
-  const list = `(${keys.map((k) => `CAST(${literal(k)} AS ${type})`).join(", ")})`;
-  return (await w.runAndReadAll(`SELECT s.rid FROM ${sideTableOf(source)} AS s WHERE s.k IN ${list} AND s.rid < ${covered} ` +
-    `UNION ALL SELECT t.rowid FROM ${target} AS t WHERE t.rowid >= ${covered} AND t.${ident(column)} IN ${list}`)).getRowsJS().map((x) => BigInt(x[0] as bigint));
+  const constants = keys.map((x) => `TRY_CAST(${literal(x)} AS ${type})`);
+  const list = `(${constants.join(", ")})`;
+  // the mark: a key staged that no constant equals, or a constant that equals no key staged (the header)
+  const inexact = `SELECT -1 WHERE (SELECT count(*) FROM ${relation} AS k WHERE k.${k} IS NOT NULL AND NOT coalesce(k.${k} IN ${list}, false)) + ` +
+    `(SELECT count(*) FROM (VALUES ${constants.map((x) => `(${x})`).join(", ")}) AS v(x) WHERE NOT EXISTS (SELECT 1 FROM ${relation} AS k WHERE k.${k} = v.x)) > 0`;
+  const ids = (await w.runAndReadAll(`SELECT s.rid FROM ${sideTableOf(source)} AS s WHERE s.k IN ${list} AND s.rid < ${covered} ` +
+    `UNION ALL SELECT t.rowid FROM ${target} AS t WHERE t.rowid >= ${covered} AND t.${ident(column)} IN ${list} UNION ALL ${inexact}`)).getRowsJS().map((x) => BigInt(x[0] as bigint));
+  return ids.includes(-1n) ? null : ids;
 }
 
 /** A TABLE REPLACED WHOLE (a copy's swap, a compaction's), in the swap's transaction: its row ids are new, so its side
@@ -197,7 +223,8 @@ export async function lookupTail(c: Pick<DuckConnection, "runAndReadAll">, sourc
  */
 export async function beginBuild(w: Pick<DuckConnection, "run" | "runAndReadAll">, c: Pick<DuckConnection, "run" | "runAndReadAll">, source: string, target: string, column: string): Promise<bigint> {
   const end = BigInt((await w.runAndReadAll(`SELECT coalesce(max(rowid), -1) + 1 FROM ${target} WHERE rowid < ${MAX_ROW_ID}`)).getRowsJS()[0]![0] as bigint);
-  await w.run(`INSERT INTO ${lookupLedger()} (source, key_column, covered, floor) VALUES ($1, $2, 0, $3) ON CONFLICT (source) DO UPDATE SET key_column = excluded.key_column, floor = excluded.floor`,
+  // the column a side table already in place holds stays its own until the swap (the module's header)
+  await w.run(`INSERT INTO ${lookupLedger()} (source, key_column, covered, floor) VALUES ($1, $2, 0, $3) ON CONFLICT (source) DO UPDATE SET floor = excluded.floor`,
     [source, column, end]);
   await c.run("BEGIN TRANSACTION");
   // its snapshot: the same rows the writer sees, as nothing writes on this turn
@@ -224,11 +251,11 @@ export async function abandonBuild(c: Pick<DuckConnection, "run">, source: strin
 
 /**
  * step three, ON THE WRITER'S TURN, in one transaction: the next version swapped in, `covered` set to the build's
- * `floor` (its rows' end, lowered by every write that may have given a row id again since), `floor` cleared and the
- * build recorded. A session reads the old side table or the new one, with the `covered` that goes with it. Answers
+ * `floor` (its rows' end, lowered by every write that may have given a row id again since), `floor` cleared, and the
+ * column it holds (`facts.column`, the build's) and the build recorded. A session reads the old side table or the new one, with the `covered` that goes with it. Answers
  * `covered`; null when the ledger's row went meanwhile (the table removed): nothing swapped, the next version dropped.
  */
-export async function swapBuilt(w: Pick<DuckConnection, "run" | "runAndReadAll">, source: string, facts: { seconds: number; entries: number; spread: KeySpread | null }): Promise<bigint | null> {
+export async function swapBuilt(w: Pick<DuckConnection, "run" | "runAndReadAll">, source: string, facts: { column: string; seconds: number; entries: number; spread: KeySpread | null }): Promise<bigint | null> {
   await w.run("BEGIN TRANSACTION");
   try {
     const r = (await w.runAndReadAll(`SELECT floor FROM ${lookupLedger()} WHERE source = $1`, [source])).getRowsJS()[0] as [bigint | null] | undefined;
@@ -240,8 +267,8 @@ export async function swapBuilt(w: Pick<DuckConnection, "run" | "runAndReadAll">
     const covered = r[0];
     await w.run(`DROP TABLE IF EXISTS ${sideTableOf(source)}`);
     await w.run(`ALTER TABLE ${nextTableOf(source)} RENAME TO ${ident(`${SIDE_PREFIX}${source}`)}`);
-    await w.run(`UPDATE ${lookupLedger()} SET covered = $2, floor = NULL, built_at = now(), build_seconds = $3, entries = $4, spread = $5, row_groups = $6 WHERE source = $1`,
-      [source, covered, facts.seconds, facts.entries, facts.spread?.perKey ?? null, facts.spread?.rowGroups ?? null]);
+    await w.run(`UPDATE ${lookupLedger()} SET key_column = $7, covered = $2, floor = NULL, built_at = now(), build_seconds = $3, entries = $4, spread = $5, row_groups = $6 WHERE source = $1`,
+      [source, covered, facts.seconds, facts.entries, facts.spread?.perKey ?? null, facts.spread?.rowGroups ?? null, facts.column]);
     await w.run("COMMIT");
     return covered;
   } catch (e) {

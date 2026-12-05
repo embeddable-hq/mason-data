@@ -325,10 +325,18 @@ paths:
   `KEYED_DELETE_KEYS`, src/duck/key-lookup.ts; issue 1157). Its key must be one column. Its caller counts the batch's
   rows (each holds a key once), and `keyedRowids` counts its distinct keys again. It reads the row ids with the
   keys written as constants, from the side table below `covered` and from the table past it, then runs `DELETE … WHERE
-  rowid IN (<constants>)`. Every other write joins as above. Why: at 100 M rows a cold batch of 50 keys or fewer read
-  22–69 MiB, where the join read 1.65–1.8 GiB, and past 50 keys the side table cost more than the join (DuckDB's
-  `dynamic_or_filter_threshold`, which is GLOBAL and is left alone). No statement that writes joins on a row id
-  (issue 1161). DETECTOR: `tests/duck-key-lookup.test.ts` "a write by key of at most 50 keys".
+  rowid IN (<constants>)`. Every other write joins as above. Why: at 100 M uuid rows, cold, a write of 1 to 50 keys
+  took 61–227 ms and read 1–114 MiB, where the join took about 1.2 s and read 1.6 GiB, and past 50 keys the side table
+  cost more than the join (DuckDB's `dynamic_or_filter_threshold`, which is GLOBAL and is left alone). No join filter
+  on a row id is pushed into a scan of the table written (issue 1161). **A constant is compared only where the engine
+  holds it equal to a key the batch stages, both ways**: a key is its text cast back, and a timestamptz's text is
+  written in the session's zone in whole minutes (Dublin's 1900 offset is -00:25:21), so its constant was another
+  instant, and the review deleted another row in its place. A batch whose constants are not exactly its keys joins.
+  **Only a side table over the table's key now is searched**: the ledger's `key_column`, set at the swap, never at a
+  build's beginning. A key moved to another column without a whole sync (a `key:`, a primary key moved) searched the
+  old column's side table with the new column's values, and kept the old rows. Such a side table is due a build at
+  once (`lookupDue`). DETECTOR: `tests/duck-key-lookup.test.ts` "a write by key of at most 50 keys", "compares only
+  keys the engine reads back" and "no longer the table's key".
 - **A key is written by only while the database enforces it, asked at every read that writes by it** (`keyNotHeld`,
   src/cdc/key-held.ts; issue 1027: a `key:` whose unique index was dropped while Mason ran let two rows share a key, and
   a poll deleted both synced rows and inserted only the one it read). Every key column NOT NULL and a valid, whole-table

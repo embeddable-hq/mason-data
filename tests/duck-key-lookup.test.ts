@@ -119,7 +119,7 @@ async function build(source: string, column: string, during: () => Promise<void>
     const entries = await l.fillBuilt(c, source, target(source), column, async (sql) => { await c.run(sql); });
     open = false;
     await during();
-    assert.notEqual(await l.swapBuilt(store.writer, source, { seconds: 0, entries, spread: null }), null);
+    assert.notEqual(await l.swapBuilt(store.writer, source, { column, seconds: 0, entries, spread: null }), null);
   } catch (e) { await l.abandonBuild(c, source, open); throw e; }
   finally { c.closeSync(); }
   built.set(source, column);
@@ -407,7 +407,7 @@ test("a write by key of at most 50 keys finds its rows through the side table an
         const entries = await l.fillBuilt(c, "public.w", W_TARGET, "id", async (sql) => { await c.run(sql); });
         open = false;
         await during();
-        assert.notEqual(await l.swapBuilt(raw, "public.w", { seconds: 0, entries, spread: null }), null);
+        assert.notEqual(await l.swapBuilt(raw, "public.w", { column: "id", seconds: 0, entries, spread: null }), null);
       } catch (e) { await l.abandonBuild(c, "public.w", open); throw e; }
       finally { c.closeSync(); }
     };
@@ -531,4 +531,167 @@ test("a write by key of at most 50 keys finds its rows through the side table an
     await sync?.stop();
     await ws.close();
   }
+});
+
+/** a column of a table synced by hand: its Postgres type (the sync's) and the engine's */
+interface Col { name: string; type: string; duck: string }
+/**
+ * A TABLE SYNCED BY HAND, with a side table, opened under a real `Sync`, for the writes by key of issue 1157's review.
+ * `public.expected` holds the rows it must hold, written by plain SQL. A row is its columns' texts as the source sends
+ * them. Each write answers which way it found the rows it replaces: through the side table, or by the join.
+ */
+async function keyedTable(file: string, table: string, cols: readonly Col[], fill: string, key: string) {
+  const l = await lookup();
+  const ws = await DuckStore.open(path.join(dir, file), () => undefined, { memoryLimit: "512MB" });
+  const slot = { slot: `mason_${table}`, publication: `mason_${table}`, owned: true };
+  const make = (): Sync => new Sync(ws, nowhere, "x", () => undefined, 3_600_000, "replication", slot, { compact: { firstCheckMs: 3_600_000 } });
+  const w = ws.writer;
+  const raw = { run: w.run.bind(w), runAndReadAll: w.runAndReadAll.bind(w) };
+  const one = async (sql: string): Promise<unknown> => (await raw.runAndReadAll(sql)).getRowsJS()[0]![0];
+  const source = `public.${table}`, target = `"public"."${table}"`;
+  const columns = cols.map((c) => ({ name: c.name, type: c.type, notNull: true, comment: null }));
+  const first = make();
+  await first.open();
+  await first.stop();
+  await raw.run(`CREATE TABLE ${target} (${cols.map((c) => `${c.name} ${c.duck} NOT NULL`).join(", ")})`);
+  await raw.run(`INSERT INTO ${target} ${fill}`);
+  await raw.run(`CREATE TABLE public.expected AS SELECT * FROM ${target}`);
+  const rows = Number(await one(`SELECT count(*) FROM ${target}`));
+  const def = (k: string): AddedTable => ({ source, schema: "public", table, key: [k], columns, foreignKeys: [], bytes: 0, rows, sync: { mode: "replication" } });
+  await raw.run(`INSERT INTO ${MASON_SCHEMA}.copy_state VALUES ('${source}', 'copied', ${rows}, 0, 1, now() - INTERVAL 2 HOUR, NULL, '${JSON.stringify(columns)}')`);
+  await raw.run(`INSERT INTO ${MASON_SCHEMA}.poll_state (source, snapshot, polled_at, sync) VALUES ('${source}', '100:100:', now() - INTERVAL 1 HOUR, 'replication')`);
+  await raw.run(`INSERT INTO ${MASON_SCHEMA}.stream_state VALUES ('${slot.slot}', '0/10', now() - INTERVAL 30 MINUTE)`);
+  await raw.run("CHECKPOINT");
+  await l.openLookups(w);
+  /** its side table over `column`, built as the sync builds it; `during` runs between the fill's commit and the swap */
+  const build = async (column: string, during: () => Promise<void> = async () => undefined): Promise<void> => {
+    const c = await ws.instance.connect();
+    let open = false;
+    try {
+      open = true;
+      await l.beginBuild(raw, c, source, target, column);
+      const entries = await l.fillBuilt(c, source, target, column, async (sql) => { await c.run(sql); });
+      open = false;
+      await during();
+      assert.notEqual(await l.swapBuilt(raw, source, { column, seconds: 0, entries, spread: null }), null);
+    } catch (e) { await l.abandonBuild(c, source, open); throw e; }
+    finally { c.closeSync(); }
+  };
+  await build(key);
+  const sync = make();
+  await sync.open();
+  await sync.stop();
+  let current = def(key);
+  await sync.setTables([current]);
+  const s = sync as unknown as { applyChanges: (b: Map<string, TableChanges>, from: "held") => Promise<void> };
+  const sent: string[] = [];
+  (w as { run: unknown }).run = async (sql: string, values?: never) => { sent.push(sql); return raw.run(sql, values); };
+  (w as { runAndReadAll: unknown }).runAndReadAll = async (sql: string, values?: never) => { sent.push(sql); return raw.runAndReadAll(sql, values); };
+  const how = (): { side: boolean; join: boolean } => ({ side: sent.some((x) => x.includes(`"key_lookup:${source}"`) && x.includes(" UNION ALL ")),
+    join: sent.some((x) => x.startsWith(`DELETE FROM ${target} AS t USING `)) });
+  const at = (k: string): number => cols.findIndex((c) => c.name === k);
+  const cast = (text: string, i: number): string => `CAST('${text}' AS ${cols[i]!.duck})`;
+  const same = async (what: string): Promise<void> => {
+    const r = (await raw.runAndReadAll(`SELECT (SELECT count(*) FROM ${target}), (SELECT count(*) FROM public.expected), (SELECT count(*) FROM (SELECT * FROM ${target} EXCEPT ALL SELECT * FROM public.expected)), ` +
+      `(SELECT count(*) FROM (SELECT * FROM public.expected EXCEPT ALL SELECT * FROM ${target})), (SELECT count(DISTINCT ${current.key[0]}) FROM ${target})`)).getRowsJS()[0]!.map(Number);
+    assert.deepEqual(r.slice(1), [r[0], 0, 0, r[0]], `${what}: [synced, expected, only synced, only expected, distinct keys] = ${r}`);
+  };
+  /** the rows expected after a write of `rows` by the table's key now; answers how many of their keys it held */
+  const expect = async (rows: ReadonlyArray<readonly string[]>): Promise<number> => {
+    const k = at(current.key[0]!);
+    const keys = rows.map((r) => cast(r[k]!, k)).join(", ");
+    const held = Number(await one(`SELECT count(*) FROM public.expected WHERE ${current.key[0]} IN (${keys})`));
+    await raw.run(`DELETE FROM public.expected WHERE ${current.key[0]} IN (${keys})`);
+    await raw.run(`INSERT INTO public.expected VALUES ${rows.map((r) => `(${r.map(cast).join(", ")})`).join(", ")}`);
+    return held;
+  };
+  return {
+    l, raw, one, def, rows,
+    build,
+    /** the table's key now, as a sources file's `key:` or the database's primary key moved to another column says it */
+    setKey: async (k: string): Promise<void> => { current = def(k); await sync.setTables([current]); },
+    /** a batch of the stream writing `rows`, applied by its own write (`applyChanges`) */
+    stream: async (rows: ReadonlyArray<readonly string[]>, what: string): Promise<{ side: boolean; join: boolean }> => {
+      const keys: TableChanges["keys"] = new Map();
+      const k = at(current.key[0]!);
+      for (const r of rows) keys.set(JSON.stringify([r[k]]), { key: [r[k]!], change: { kind: "row", values: [...r] } });
+      sent.length = 0;
+      await s.applyChanges(new Map([[source, { stay: null, truncated: false, keys, counts: noCounts() }]]), "held");
+      const route = how();
+      await expect(rows);
+      await same(`the stream: ${what}`);
+      return route;
+    },
+    /** a poll's changed rows, staged as the poll stages them and written by its own write (`writeStaged`) */
+    poll: async (rows: ReadonlyArray<readonly string[]>, what: string): Promise<{ side: boolean; join: boolean }> => {
+      await raw.run(`CREATE OR REPLACE TEMP TABLE _mason_polled_k (${cols.map((c, i) => `c${i} ${c.duck}`).join(", ")})`);
+      await raw.run(`INSERT INTO _mason_polled_k VALUES ${rows.map((r) => `(${r.map(cast).join(", ")})`).join(", ")}`);
+      sent.length = 0;
+      await raw.run("BEGIN TRANSACTION");
+      let updated: number;
+      try {
+        updated = await writeStaged(w, current, target, "temp.main._mason_polled_k", "", null, [], [], rows.length);
+        await raw.run("COMMIT");
+      } catch (e) { await raw.run("ROLLBACK"); throw e; }
+      await raw.run("DROP TABLE _mason_polled_k");
+      const route = how();
+      assert.equal(updated, await expect(rows), `the poll: ${what}: the rows it counted as updated`);
+      await same(`the poll: ${what}`);
+      return route;
+    },
+    /** whether the sync finds the side table due a build (`lookupDue`, as its check every 10 minutes asks) */
+    due: async (): Promise<boolean> => {
+      const c = await ws.instance.connect();
+      try { return await (sync as unknown as { lookupDue: (c: unknown, t: AddedTable, rows: number) => Promise<boolean> }).lookupDue(c, current, rows); }
+      finally { c.closeSync(); }
+    },
+    close: async (): Promise<void> => { await sync.stop(); await ws.close(); },
+  };
+}
+
+test("a write by key through the side table compares only keys the engine reads back as they are stored: a timestamptz key, in a zone whose old offset has seconds", { timeout: 300_000 }, async () => {
+  // keys scattered over seconds of January 1900, when Dublin was 25 minutes 21 seconds behind UTC (an offset the
+  // engine's text writes in whole minutes), and over seconds of March 2024, in whole hours
+  const at = (base: number, i: number): string => new Date(base + ((i * 7919) % 300_000) * 1000).toISOString().replace("T", " ").replace(".000Z", "+00");
+  const old = Date.UTC(1900, 0, 1), recent = Date.UTC(2024, 2, 1);
+  const t = await keyedTable("zone.db", "z", [{ name: "id", type: "timestamp with time zone", duck: "TIMESTAMPTZ" }, { name: "n", type: "integer", duck: "INTEGER" }],
+    `SELECT TIMESTAMPTZ '1900-01-01 00:00:00+00' + to_seconds(((i * 7919) % 300000)::BIGINT), i FROM range(300000) r(i) UNION ALL ` +
+    `SELECT TIMESTAMPTZ '2024-03-01 00:00:00+00' + to_seconds(((i * 7919) % 300000)::BIGINT), 1000000 + i FROM range(1000) r(i)`, "id");
+  try {
+    await t.raw.run("SET TimeZone = 'Europe/Dublin'");
+    assert.equal(await t.one("SELECT current_setting('TimeZone')"), "Europe/Dublin");
+    // the rows of n = 5, 6 and 7 updated (n = -n): each replaces its own row, and no other
+    await t.stream([5, 6, 7].map((i) => [at(old, i), String(-i)]), "keys of 1900 in Dublin");
+    await t.poll([8, 9, 10].map((i) => [at(old, i), String(-i)]), "keys of 1900 in Dublin");
+    // keys whose offset is whole: still found through the side table
+    assert.deepEqual(await t.stream([5, 6, 7].map((i) => [at(recent, i), String(-1000000 - i)]), "keys of 2024 in Dublin"), { side: true, join: false });
+    assert.deepEqual(await t.poll([8, 9, 10].map((i) => [at(recent, i), String(-1000000 - i)]), "keys of 2024 in Dublin"), { side: true, join: false });
+  } finally { await t.close(); }
+});
+
+test("a side table over a column that is no longer the table's key is searched by no write, and is built again over the key", { timeout: 300_000 }, async () => {
+  const t = await keyedTable("moved.db", "m", [{ name: "id", type: "uuid", duck: "UUID" }, { name: "cu", type: "uuid", duck: "UUID" }, { name: "ci", type: "integer", duck: "INTEGER" },
+    { name: "n", type: "integer", duck: "INTEGER" }], "SELECT md5(i::VARCHAR)::UUID, md5('c' || i::VARCHAR)::UUID, 1000000 + i, i FROM range(300000) r(i)", "id");
+  const cu = async (i: number): Promise<string> => String(await t.one(`SELECT md5('c' || ${i}::VARCHAR)::UUID::VARCHAR`));
+  const row = async (i: number, n: number): Promise<string[]> => [String(await t.one(`SELECT md5(${i}::VARCHAR)::UUID::VARCHAR`)), await cu(i), String(1000000 + i), String(n)];
+  try {
+    // THE KEY MOVED to an integer column (the side table is over `id`): the rows of n = 5, 6 and 7 updated by it
+    await t.setKey("ci");
+    assert.deepEqual(await t.stream(await Promise.all([5, 6, 7].map((i) => row(i, -i))), "the key moved to ci"), { side: false, join: true });
+    assert.deepEqual(await t.poll(await Promise.all([8, 9, 10].map((i) => row(i, -i))), "the key moved to ci"), { side: false, join: true });
+    // and to another uuid column, whose values cast to the side table's type and match none of its keys
+    await t.setKey("cu");
+    assert.deepEqual(await t.stream(await Promise.all([11, 12, 13].map((i) => row(i, -i))), "the key moved to cu"), { side: false, join: true });
+    assert.deepEqual(await t.poll(await Promise.all([14, 15, 16].map((i) => row(i, -i))), "the key moved to cu"), { side: false, join: true });
+    // the side table is due a build over the key, at once, not once its tail passes its share
+    assert.equal(await t.due(), true, "a side table over another column than the key is due a build");
+    // BUILT AGAIN over the key, a batch written between its fill and its swap: until the swap, the side table in place
+    // is over `id`, whatever column the build began over
+    await t.build("cu", async () => {
+      assert.deepEqual(await t.stream(await Promise.all([17, 18, 19].map((i) => row(i, -i))), "during the build over cu"), { side: false, join: true });
+    });
+    assert.equal(await t.one(`SELECT key_column FROM ${t.l.lookupLedger()} WHERE source = 'public.m'`), "cu");
+    assert.deepEqual(await t.stream(await Promise.all([20, 21, 22].map((i) => row(i, -i))), "after the build over cu"), { side: true, join: false });
+    assert.deepEqual(await t.poll(await Promise.all([17, 23, 24].map((i) => row(i, -i))), "after the build over cu"), { side: true, join: false });
+  } finally { await t.close(); }
 });
