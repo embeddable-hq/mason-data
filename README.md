@@ -162,6 +162,24 @@ project, as a Postgres replica does.
 If you change a table's `sync:`, Mason keeps its data and catches it up with one poll. [`docs/DESIGN.md`](docs/DESIGN.md#keeping-a-copy-current)
 explains how each one works, and why.
 
+**How the synced data is stored.** Mason keeps each table's rows in the order your database stores them. That is
+usually the order they were created. So a query about recent data, such as last week's orders, reads just that part of
+the table, and it is fast.
+
+- **New rows** are added at the end of the table.
+- **Updates and deletes** are applied in batches. On a table of over 1 M rows, the batches are a few seconds apart.
+- **Old versions of rows** leave space behind. Mason tidies it up in the background, and the table keeps answering
+  queries meanwhile.
+- **A table whose primary key is random**, such as a UUID, gets a quick way to find one row by its key.
+
+**When a table's columns change on your database**, Mason notices the next time it reads the table. It syncs that
+table again in full, in the background. Queries keep getting answers from the data it already has until the new sync
+is ready. Mason never changes your database's tables.
+
+- **A new column** is synced when the table's entry syncs every column. A new column whose name looks like a secret is
+  left out, and Mason says so.
+- **A renamed column** is followed. So a column you left out stays out under its new name.
+
 ### Connect a tool
 
 Which command depends on where the tool runs:
@@ -280,6 +298,9 @@ docker compose exec mason mason user add metabase
 - **One container per volume.** Only one process can write the synced data. Deploy with stop-then-start (in
   Kubernetes, `strategy: Recreate`). The synced data stays on the volume, so a deploy is a few seconds of downtime,
   not a sync from scratch.
+- **Where the data lives.** Mason keeps the synced data on the disk of the machine it runs on. To serve more people at
+  once, give that machine more CPU and memory. To run Mason in several places, such as one per region, run a separate
+  Mason in each. Each one syncs from your database on its own.
 - **TLS.** Clients from outside the container need it. `MASON_PG_SELF_SIGNED_TLS=1` makes a certificate (clients use
   `sslmode=require`), or mount one from your CA.
 - **Memory.** Give the container 3 GiB or more, and enough for the columns your dashboards read.
