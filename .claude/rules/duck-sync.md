@@ -326,7 +326,7 @@ paths:
   rows (each holds a key once), and `keyedRowids` counts its distinct keys again. It reads the row ids with the
   keys written as constants, from the side table below `covered` and from the table past it, then runs `DELETE … WHERE
   rowid IN (<constants>)`. Every other write joins as above. Why: at 100 M uuid rows, cold, a write of 1 to 50 keys
-  took 61–227 ms and read 1–114 MiB, where the join took about 1.2 s and read 1.6 GiB, and past 50 keys the side table
+  took 80–265 ms and read 1–115 MiB, where the join took 1.4–1.56 s and read 1.6 GiB, and past 50 keys the side table
   cost more than the join (DuckDB's `dynamic_or_filter_threshold`, which is GLOBAL and is left alone). No join filter
   on a row id is pushed into a scan of the table written (issue 1161). **A constant is compared only where the engine
   holds it equal to a key the batch stages, both ways**: a key is its text cast back, and a timestamptz's text is

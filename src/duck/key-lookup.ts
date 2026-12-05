@@ -142,8 +142,8 @@ export async function lowerCovered(w: Pick<DuckConnection, "run" | "runAndReadAl
 }
 
 /** THE MOST DISTINCT KEYS A WRITE BY KEY FINDS THROUGH THE SIDE TABLE (issue 1157; docs/DESIGN.md "A lookup by
- *  key"). At 100 M uuid rows, cold, a write of 1 to 50 keys through it took 61–227 ms and read 1–114 MiB, where the
- *  join took about 1.2 s and read 1.6 GiB of keys. Past 50 the issue's measurement found the side table cost more than
+ *  key"). At 100 M uuid rows, cold, a write of 1 to 50 keys through it took 80–265 ms and read 1–115 MiB, where the
+ *  join took 1.4–1.56 s and read 1.6 GiB of keys. Past 50 the issue's measurement found the side table cost more than
  *  the join: DuckDB's engine pushes a join's keys into a scan as a list only up to its `dynamic_or_filter_threshold`
  *  (50). So past it a write by key joins, as it always did */
 export const KEYED_DELETE_KEYS = 50;

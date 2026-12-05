@@ -1078,9 +1078,9 @@ something, now reads the row ids instead (`keyedRowids`). It writes the keys as 
 table below `covered` and of the table past it. Then it deletes those row ids, written as constants. Every other batch
 joins as before. The owner chose this narrow form from the measurement on issue 1157:
 
-- At 100 M uuid rows, cold, a write of 1 to 50 keys took 61–227 ms through the side table where the join took about
-  1.2 s. It read 1–114 MiB where the join read 1.6 GiB. Warm at 10 M rows, where the whole key column is already in
-  memory, a write of 10 or 50 keys was 7–27 ms slower than the join.
+- At 100 M uuid rows, cold, a write of 1 to 50 keys took 80–265 ms through the side table where the join took 1.4–1.56
+  s. It read 1–115 MiB where the join read 1.6 GiB. Warm at 10 M rows, where the whole key column is already in
+  memory, a write of 10 keys was 18–20 ms slower than the join, and one of 50 keys 47–62 ms slower.
 - Past 50 keys it was 1.2 to 3.3 times slower than the join. DuckDB pushes a join's keys into a scan as a list only
   up to `dynamic_or_filter_threshold` (50). Past it only a range and a bloom filter, and random keys cover the whole
   range, so the whole side table is read. That setting is GLOBAL, so it is left alone: it would change every query's
