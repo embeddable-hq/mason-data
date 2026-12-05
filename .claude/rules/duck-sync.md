@@ -321,6 +321,13 @@ paths:
   row: each is a scan of the key column — 4 ms a 10,000-change piece on 1 M uuid rows, 0.35–1.8 s on 195 M, tens of
   seconds on the test server's disk — so a stream batch that changes a table over `BIG_TABLE_ROWS` is applied by time as well
   (`applySize`: at most every 5 s, pieces of up to 50,000). A bigserial key prunes (heap order puts its zonemaps in order).
+  **A write of at most 50 keys to a table whose side table covers something deletes by row id** (`keyedRowids`,
+  `KEYED_DELETE_KEYS`, src/duck/key-lookup.ts; issue 1157). Its key must be one column. It reads the row ids with the
+  keys written as constants, from the side table below `covered` and from the table past it, then runs `DELETE … WHERE
+  rowid IN (<constants>)`. Every other write joins as above. Why: at 100 M rows a cold batch of 50 keys or fewer read
+  22–69 MiB, where the join read 1.65–1.8 GiB, and past 50 keys the side table cost more than the join (DuckDB's
+  `dynamic_or_filter_threshold`, which is GLOBAL and is left alone). No statement that writes joins on a row id
+  (issue 1161). DETECTOR: `tests/duck-key-lookup.test.ts` "a write by key of at most 50 keys".
 - **A key is written by only while the database enforces it, asked at every read that writes by it** (`keyNotHeld`,
   src/cdc/key-held.ts; issue 1027: a `key:` whose unique index was dropped while Mason ran let two rows share a key, and
   a poll deleted both synced rows and inserted only the one it read). Every key column NOT NULL and a valid, whole-table
@@ -399,11 +406,13 @@ paths:
 - **Every transaction that may add rows to a table with a side table for its lookups by key first lowers its
   `covered`** (`lowerCovered`, src/duck/key-lookup.ts; issue 1148; docs/DESIGN.md "A lookup by key"). Once a table's
   last row groups are all deleted and a checkpoint drops them, DuckDB gives their row ids again, below what the side
-  table covers, and a lookup would miss the new row. A poll's and a batch's `writeStaged`, the stream's
-  `applyChanges` and the stored JSON fills lower it. A new writer of a synced table must too. A table replaced whole
-  (a copy's swap, a compaction's) calls `coverNothing` in the swap's transaction. A build takes its snapshot on the
+  table covers, and a lookup would miss the new row. A small write by key would miss it too, and leave two rows of one
+  key (issue 1157). A poll's and a batch's `writeStaged`, the stream's `applyChanges` and the stored JSON fills lower
+  it. A new writer of a synced table must too. A table replaced whole (a copy's swap, a compaction's) calls
+  `coverNothing` in the swap's transaction. A build takes its snapshot on the
   writer's turn (`beginBuild`), and swaps on it (`swapBuilt`). No write path writes the side table. DETECTOR:
-  `tests/duck-key-lookup.test.ts` "a row id given again", `tests/integration/duck-key-lookup.itest.ts`.
+  `tests/duck-key-lookup.test.ts` "a row id given again" and "a write by key of at most 50 keys",
+  `tests/integration/duck-key-lookup.itest.ts`.
 - **No INSERT … SELECT into an empty CREATE TABLE AS of the same transaction** (`writeByKey`; the review of PR 856):
   DuckDB 2.0.0 reads back NOTHING of a table made by `CREATE TABLE AS … LIMIT 0` and filled by one INSERT … SELECT of a
   row group's rows (122,880) or more in that transaction (`count(*)` says them all; lost even after the COMMIT), and a

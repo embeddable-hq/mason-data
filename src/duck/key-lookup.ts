@@ -32,6 +32,12 @@
  *
  * DuckDB's own row ids of a transaction's own rows are its own (`MAX_ROW_ID` and up) until it commits, so the side
  * table cannot be written in a write's transaction; it needs not be.
+ *
+ * A SMALL WRITE BY KEY FINDS THE ROWS IT REPLACES HERE TOO (issue 1157, `keyedRowids`): a batch of the poll or the
+ * stream of at most `KEYED_DELETE_KEYS` keys, on a table whose side table covers something, deletes by the row ids read
+ * here and from the tail, never by a scan of the key column. So `covered` decides what a write deletes, not only what a
+ * lookup finds: a write that adds rows without lowering it first leaves two rows of one key once a later write
+ * replaces one of them, until the table is synced again whole.
  */
 import type { DuckConnection } from "./executor.ts";
 import type { TreeValue } from "./pgtree.ts";
@@ -126,6 +132,38 @@ export async function lowerCovered(w: Pick<DuckConnection, "run" | "runAndReadAl
   if (past !== null) return;
   const end = BigInt((await w.runAndReadAll(`SELECT coalesce(max(rowid), -1) + 1 FROM ${target} WHERE rowid < ${MAX_ROW_ID}`)).getRowsJS()[0]![0] as bigint);
   await w.run(`UPDATE ${lookupLedger()} SET covered = least(covered, ${end}), floor = CASE WHEN floor IS NULL THEN NULL ELSE least(floor, ${end}) END WHERE source = $1`, [source]);
+}
+
+/** THE MOST DISTINCT KEYS A WRITE BY KEY FINDS THROUGH THE SIDE TABLE (issue 1157; docs/DESIGN.md "A lookup by
+ *  key"). Up to 50 keys, a batch's delete read 22–69 MiB through it at 100 M rows, where its join read 1.65–1.8 GiB
+ *  of keys. Past it the side table cost more than the join: DuckDB's engine pushes a join's keys into a scan as a list
+ *  only up to its `dynamic_or_filter_threshold` (50). So past it a write by key joins, as it always did */
+export const KEYED_DELETE_KEYS = 50;
+
+/**
+ * THE ROWS A WRITE BY KEY REPLACES, FOUND THROUGH THE SIDE TABLE (issue 1157), in the write's transaction on `w`, before
+ * it adds any row: the row ids of `relation`'s keys (a table or a parenthesised SELECT, its key column named `named`).
+ * Below `covered` they are read from the side table, and at and past it from the table itself (the tail: the rows
+ * written since the build, and this transaction's own). Both reads write the keys as constants, never a join, so the
+ * engine filters each scan by a list of values (no join filter is pushed into a scan of the table written, the class of
+ * issue 1161). An entry below `covered` may name a deleted row (the module's header), which a delete by row id skips.
+ * So the ids hold every row of those keys, by the module's invariant, which every write that adds rows keeps by
+ * lowering `covered` first (`lowerCovered`): a write that skips it would leave a row of a key undeleted beside its new
+ * one. Answers null where the table's side table covers nothing, or its keys are more than `KEYED_DELETE_KEYS`: the
+ * caller joins instead.
+ */
+export async function keyedRowids(w: Pick<DuckConnection, "runAndReadAll">, source: string, target: string, column: string, relation: string, named: string): Promise<bigint[] | null> {
+  // `covered` and the key's type, as the side table holds it (built from the table's own column)
+  const r = (await w.runAndReadAll(`SELECT l.covered, (SELECT typeof(s.k) FROM ${sideTableOf(source)} AS s LIMIT 1) FROM ${lookupLedger()} AS l WHERE l.source = $1 AND l.built_at IS NOT NULL`,
+    [source])).getRowsJS()[0] as [bigint, string | null] | undefined;
+  if (r === undefined || r[0] <= 0n || r[1] === null) return null;
+  const [covered, type] = r;
+  const keys = (await w.runAndReadAll(`SELECT DISTINCT k.${ident(named)}::VARCHAR FROM ${relation} AS k WHERE k.${ident(named)} IS NOT NULL`)).getRowsJS().map((x) => String(x[0]));
+  if (keys.length > KEYED_DELETE_KEYS) return null;
+  if (keys.length === 0) return [];
+  const list = `(${keys.map((k) => `CAST(${literal(k)} AS ${type})`).join(", ")})`;
+  return (await w.runAndReadAll(`SELECT s.rid FROM ${sideTableOf(source)} AS s WHERE s.k IN ${list} AND s.rid < ${covered} ` +
+    `UNION ALL SELECT t.rowid FROM ${target} AS t WHERE t.rowid >= ${covered} AND t.${ident(column)} IN ${list}`)).getRowsJS().map((x) => BigInt(x[0] as bigint));
 }
 
 /** A TABLE REPLACED WHOLE (a copy's swap, a compaction's), in the swap's transaction: its row ids are new, so its side

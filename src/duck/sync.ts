@@ -90,7 +90,7 @@ import { numericWiderThan } from "../lib/pg-numeric.ts";
 import { columnListText, gapLine, namedPublicationVerdict, openNowOf, openSql, readNamedPublication, writersOf, writersOver, writersRecheckMs, writersSql, type WriterWait } from "./publication.ts";
 import { isFailure, type SyncEventInput } from "./events.ts";
 import { originHere } from "../lib/failure-facts.ts";
-import { abandonBuild, beginBuild, coverNothing, dropLookup, fillBuilt, keySpread, LOOKUP_MIN_ROW_GROUPS, LOOKUP_REMEASURE_MS, LOOKUP_TAIL_SHARE, lookupKeyType, lookupTail, lowerCovered, openLookups, spreadWanted, swapBuilt, targetOf } from "./key-lookup.ts";
+import { abandonBuild, beginBuild, coverNothing, dropLookup, fillBuilt, keyedRowids, KEYED_DELETE_KEYS, keySpread, LOOKUP_MIN_ROW_GROUPS, LOOKUP_REMEASURE_MS, LOOKUP_TAIL_SHARE, lookupKeyType, lookupTail, lowerCovered, openLookups, spreadWanted, swapBuilt, targetOf } from "./key-lookup.ts";
 import { COMPACT_DISK_MARGIN_BYTES, COMPACT_MIN_WASTE_BLOCKS, COMPACT_WASTE_SHARE, CompactNoRoom, CompactTooLarge, dropLeftovers, pieceRows, readShape, rewrite, sideOf, spilled, swapSql, unspilled, wasteOf, type TableShape, type Waste } from "./compact.ts";
 import { extensionFailure, loadPostgresSql } from "./extensions.ts";
 import { compressionClause, distinctRows, exactLength, isTextType, needsDistinct, sourceDistinctSql, sourceLengthsSql, lengthSamplesOf, textStorage, withDistinct, type TextStorage } from "./text-compression.ts";
@@ -569,14 +569,27 @@ const WRITE_ROWS = "__mason_write_rows";
 const WRITE_PARTIAL = "__mason_write_partial";
 const WRITE_ROW = "__mason_row";
 
+/** a write by key on a table with a side table for its lookups by key (src/duck/key-lookup.ts): its source, and at
+ *  most how many distinct keys it writes, as its caller counts them without a statement */
+export interface KeyedRoute { source: string; keys: number }
+
 /**
  * A WRITE BY KEY WITHOUT AN INDEX: the rows of `target` whose key is one of `relation`'s (a table or a parenthesised
  * SELECT, its key columns named `named`, in the key's order) deleted by ONE join against the table's key column — a
  * scan of that column, the price of having no index (`POLL_PIECE_ROWS` has the measurements; a bigserial key prunes,
  * heap order putting its zonemaps in order). Answers how many went. A table with no key deletes nothing.
+ *
+ * A TABLE WITH A SIDE TABLE (`route`), a key of one column and at most `KEYED_DELETE_KEYS` keys: the rows are found
+ * through the side table and deleted by their row ids, written as constants (`keyedRowids`; issue 1157). Its caller
+ * lowered what the side table covers before any write of its transaction added a row (`lowerCovered`), or a row of a
+ * key would be left beside its new one. A side table that covers nothing, or more keys, join as above.
  */
-async function deleteKeys(w: DuckConnection, t: Pick<AddedTable, "key">, target: string, relation: string, named: readonly string[]): Promise<number> {
+async function deleteKeys(w: DuckConnection, t: Pick<AddedTable, "key">, target: string, relation: string, named: readonly string[], route: KeyedRoute | null = null): Promise<number> {
   if (t.key.length === 0) return 0;
+  if (route !== null && t.key.length === 1 && route.keys <= KEYED_DELETE_KEYS) {
+    const ids = await keyedRowids(w, route.source, target, t.key[0]!, relation, named[0]!);
+    if (ids !== null) return ids.length === 0 ? 0 : Number((await w.run(`DELETE FROM ${target} WHERE rowid IN (${ids.join(", ")})`)).rowsChanged);
+  }
   const on = t.key.map((k, i) => `t.${ident(k)} = k.${ident(named[i]!)}`).join(" AND ");
   return Number((await w.run(`DELETE FROM ${target} AS t USING ${relation} AS k WHERE ${on}`)).rowsChanged);
 }
@@ -587,13 +600,16 @@ async function deleteKeys(w: DuckConnection, t: Pick<AddedTable, "key">, target:
  *  a timestamptz of `buckets` (one its table holds a hidden bucket column for) has its bucket computed from its value.
  *  `kept` null writes no stored JSON path: a whole sync's side table, whose paths `fillSide` fills before its swap.
  *  Answers how many of the staged rows' keys the table held before the write (the rows its delete removed): the rows
- *  UPDATED, the rest of the stage ADDED (`PolledTable`) — DuckDB's own count of the delete, so no statement more */
+ *  UPDATED, the rest of the stage ADDED (`PolledTable`) — DuckDB's own count of the delete, so no statement more.
+ *  `lookup`: the rows `where` picks, when the table has a side table for its lookups by key (`deleteKeys`'s route);
+ *  null when it has none, or the rows go to a whole sync's side table */
 export async function writeStaged(w: DuckConnection, t: Pick<AddedTable, "key" | "columns" | "source">, target: string, stage: string, where: string, kept: KeptJsonPaths | null,
-  scaled: readonly string[] = [], buckets: readonly string[] = [], lookup = false): Promise<number> {
+  scaled: readonly string[] = [], buckets: readonly string[] = [], lookup: number | null = null): Promise<number> {
   const named = t.key.map((k) => `c${t.columns.findIndex((c) => c.name === k)}`);
-  const held = await deleteKeys(w, t, target, `(SELECT ${named.map(ident).join(", ")} FROM ${stage}${where})`, named);
-  // the rows inserted below may take row ids its side table covers (src/duck/key-lookup.ts): what it covers lowered first
-  if (lookup) await lowerCovered(w, t.source, target);
+  // the rows inserted below may take row ids its side table covers (src/duck/key-lookup.ts): what it covers lowered
+  // first, so the delete below finds every row of its keys through the side table, and every later write does
+  if (lookup !== null) await lowerCovered(w, t.source, target);
+  const held = await deleteKeys(w, t, target, `(SELECT ${named.map(ident).join(", ")} FROM ${stage}${where})`, named, lookup === null ? null : { source: t.source, keys: lookup });
   // the table's columns named, its plain numerics' scales and its stored JSON paths computed from the staged text and JSON
   const stored = kept?.stored(t.source, (c) => ident(`c${t.columns.findIndex((x) => x.name === c)}`)) ?? { names: [], values: [] };
   const scales = scaled.map((c) => scaleSql(ident(`c${t.columns.findIndex((x) => x.name === c)}`)));
@@ -4798,7 +4814,8 @@ export class Sync {
       }
       // the deleted keys and the written rows' keys, read from both tables at once (never gathered: the method's header)
       const relation = whole.length ? `(SELECT ${keys} FROM ${WRITE_KEYS} UNION ALL SELECT ${keys} FROM ${WRITE_ROWS})` : WRITE_KEYS;
-      delta -= await deleteKeys(w, t, target, relation, t.key);
+      // a table with a side table: at most this many keys, each once in the batch (a deleted key's or a written row's)
+      delta -= await deleteKeys(w, t, target, relation, t.key, this.lookupRows.has(t.source) ? { source: t.source, keys: gone.length + whole.length } : null);
       await w.run(`DROP TABLE ${WRITE_KEYS}`);
     }
     if (whole.length) {
@@ -5949,7 +5966,7 @@ export class Sync {
           step(t, "writing");
           // the rows whose key the table held are UPDATED, the rest ADDED (`PolledTable`), as the delete by key counted them
           const updated = Math.min(staged, await writeStaged(w, t, target, stage, "", into === undefined ? this.kept : null, scaleds.get(t.source), bucketeds.get(t.source),
-            into === undefined && this.lookupRows.has(t.source)));
+            into === undefined && this.lookupRows.has(t.source) ? staged : null));
           const c1 = Date.now();
           const { rows, deleted, countMs } = await reconcile(t, target, from);
           if (into === undefined) await w.run(this.pollStateSql(t, snapshot, polledAt));
@@ -6010,7 +6027,7 @@ export class Sync {
           try {
             doing = `${t.source}: writing piece ${i + 1} of ${n} of its ${staged} changed row(s) by key`;
             await this.interruptible(lane, () => writeStaged(w, t, target, stage, ` WHERE rowid >= ${i * POLL_PIECE_ROWS} AND rowid < ${(i + 1) * POLL_PIECE_ROWS}`, into === undefined ? this.kept : null, scaleds.get(t.source),
-              bucketeds.get(t.source), into === undefined && this.lookupRows.has(t.source)));
+              bucketeds.get(t.source), into === undefined && this.lookupRows.has(t.source) ? Math.min(POLL_PIECE_ROWS, staged - i * POLL_PIECE_ROWS) : null));
             if (i === n - 1 && into === undefined) {
               await w.run(this.pollStateSql(t, snapshot, polledAt));
             }
