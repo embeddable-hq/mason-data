@@ -322,7 +322,8 @@ paths:
   seconds on the test server's disk — so a stream batch that changes a table over `BIG_TABLE_ROWS` is applied by time as well
   (`applySize`: at most every 5 s, pieces of up to 50,000). A bigserial key prunes (heap order puts its zonemaps in order).
   **A write of at most 50 keys to a table whose side table covers something deletes by row id** (`keyedRowids`,
-  `KEYED_DELETE_KEYS`, src/duck/key-lookup.ts; issue 1157). Its key must be one column. It reads the row ids with the
+  `KEYED_DELETE_KEYS`, src/duck/key-lookup.ts; issue 1157). Its key must be one column. Its caller counts the batch's
+  rows (each holds a key once), and `keyedRowids` counts its distinct keys again. It reads the row ids with the
   keys written as constants, from the side table below `covered` and from the table past it, then runs `DELETE … WHERE
   rowid IN (<constants>)`. Every other write joins as above. Why: at 100 M rows a cold batch of 50 keys or fewer read
   22–69 MiB, where the join read 1.65–1.8 GiB, and past 50 keys the side table cost more than the join (DuckDB's

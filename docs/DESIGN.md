@@ -1073,7 +1073,7 @@ nothing from that swap on (`coverNothing`, in the swap's transaction) until it i
 
 **A small write by key finds its rows through the side table too** (issue 1157; 2026-12-05). The poll and the stream
 delete the rows a batch replaces before they insert its rows. That delete was a join against the whole key column. A
-batch of at most 50 distinct keys (`KEYED_DELETE_KEYS`), on a table with a key of one column whose side table covers
+batch of at most 50 rows (`KEYED_DELETE_KEYS`; a batch holds each key once), on a table with a key of one column whose side table covers
 something, now reads the row ids instead (`keyedRowids`). It writes the keys as constants in a SELECT of the side
 table below `covered` and of the table past it. Then it deletes those row ids, written as constants. Every other batch
 joins as before. The owner chose this narrow form from the measurement on issue 1157:
