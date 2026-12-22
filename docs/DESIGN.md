@@ -964,7 +964,7 @@ are `.claude/rules/duck-sync.md` "Keeping a copy current". Why each is so:
 | a change is written as the COPY's columns (`Sync.asCopied`, `projectTuple`) | a column removed from a 22 M-row table's entry and restored during its re-copy: held changes named a column the copy lacked (`Binder Error`) and the table stopped |
 | a batch holds a table's changes of ONE stay in the stream, and only the stay it is in now is applied (`StreamedTable.stay`) | told apart by columns, two copies inside one 500 ms flush (a sources file edited and restored, 0.2 s each on CI) mixed two shapes in a batch and held the table 5 minutes; the same race dropped changes made after the catch-up's poll, and could replay an old change over a newer one |
 | a table needing a copy or catch-up gets a pass at once or at its back-off's end (`followUp`, `wakeAt`) | a pass runs only when kicked: 7+ minutes with no copy on the test server |
-| each join and leave is a log line with its position; `mason status` shows position, lag and counts | the first run printed one stream line in 35 minutes; commit → applied then measured 0.2–5.5 s |
+| each join and leave is a log line with its position; `mason status` shows position, lag and counts | the first run printed one stream line in 35 minutes; commit → applied then measured 0.2–5.5 s. Measured under steady loads since: docs/MEASUREMENTS.md "How far behind Postgres" (issue 1207) |
 | the database's position: a connection at most every 5 s, never the keepalive | a walsender's keepalive carries its READ position, wrong while it decodes a backlog |
 | any failure but the source going away restarts the stream, back-off doubled, at most 5 minutes | each start decodes the slot's WAL again on the source |
 | a table's key is checked before its first change after each relation message, from the message's replica identity when it shows the key, else by one catalog query; a key not held refuses that table alone until it holds again, then one poll catches it up (`keyShown`, `streamKeyHeld`, issue 1062, 2026-11-15) | every change is written by key, so with the primary key dropped a duplicate's INSERT replaced the synced row it shared a key with, under the default identity, `FULL`, `USING INDEX` and in the DDL's own transaction alike (the four cases of `duck-stream.itest.ts`, each lost at main). Postgres sends a relation message after any change of a table's definition, before its next change, and builds it from the catalog as of that change, so it is the moment to ask. The check is never per batch, and never a timer. A `FULL` identity flags every column and shows nothing, so its tables are asked of the catalog: a connection of its own, as the database's position is read, and the poll's own `keyHeldSql` (issue 1027: 0.5 ms on the database, no lock). The catch-up after a refusal holds the table's changes only once the stream has passed the database's position read just after the key was found back (`keyBackPassed`): the way out deletes the duplicate and restores the key in one transaction, and with the catch-up asking every second while the stream still decoded that transaction (100,000 rows of another table before it), its DELETE of the duplicate was held or streamed and removed the synced row sharing the key, three runs of three with the wait taken out. That position must be past every commit the key's read could see, so it is the INSERT position on a primary (`visibleLsn`; xact.c `RecordTransactionCommit` inserts the commit record, and only then `ProcArrayEndTransaction` makes it visible), never the WRITE position: an asynchronous commit is visible before its WAL is written, 40 of 40 on the review's server for 2 to 197 ms, and the review of PR 1068 lost the row in 2 of 7 aimed tries; the itest aims it 3 times through `onKeyBack`. An insert position just past a page header is taken back to the page's start, where a stream position can land (nothing ends inside a header). On a standby it is the RECEIVED position: a commit is visible once replayed, from WAL already received, and the replay position moves only after the record's replay. The default identity with no column flagged shows the primary key gone when the change was written, so an immediate primary key in the catalog now means it was restored since, and the table is refused (the review: the key dropped, a duplicate inserted, deleted under `FULL` and the key restored, all before the stream decoded them, lost the row at the head and at main). Not covered: the same sequence when the duplicate was written under `FULL` or an identity over other columns, or the key came back as a unique index, not a primary key. The catalog then holds the key, and nothing in the change log says it was gone. Closing it would mean a full read of the table at every `REINDEX CONCURRENTLY` of its key |
@@ -5064,6 +5064,38 @@ Four tables of a real database (the largest keyed tables under 5 GiB), each copi
 | T4 (8 columns, jsonb) | 3.16 M | 1.33 GiB | 4.8 s | 1.4 – 3.5 s | 98 – 213 ms |
 
 13.1 GiB in 110 s (~120 MiB/s) into an 8.8 GiB file; a poll 13–17 s of the source's time, its snapshot read 0–13 ms.
+
+### How far behind Postgres (issue 1207, 2026-12-01)
+
+**The question.** How long after a commit on Postgres can a query through Mason see it? docs/MEASUREMENTS.md "How
+far behind Postgres" has the numbers, and docs/BENCHMARK.md "The latency mode" the method
+(`node scripts/bench-replica.ts --latency`). They were measured in a 4 vCPU, 15.7 GiB development container, not the
+benchmark machine (the owner's decision: that session could not reach it). The run is one command, to repeat there.
+
+**How it is measured, and why.**
+- **A commit's lag ends when a query through the listener sees it**, never when the stream says it applied it. That
+  is what a dashboard meets. One process writes and probes, so both times are on one clock.
+- **The probe runs at most every 50 ms.** Back to back it sent about 100 queries a second. A dry run measured the same
+  lag either way, so the lighter probe was kept.
+- **A run's writer goes on 5 s past its window.** The stream applies a batch at a commit once 500 ms have passed since
+  its first change, or else at its next keepalive, which Mason asks for every 10 s. A run that stopped writing at its
+  window's end put its last commits at up to 10 s, and that was 1 % of a 100-a-second run: its p99. The slow rates
+  measure what a lone commit waits for on their own.
+- **Each run changes one thing** from the run it names: the rate, the rows a transaction, queries beside it, the
+  streamed table's size, a stop's length, a first sync beside it.
+- **A poll's time on Postgres is read from Postgres's log** (`log_min_duration_statement = 0` for Mason's role), apart
+  from Mason's own time for the poll (its `polled` events).
+
+**What it found** (the section says it with the numbers).
+- Under a steady load the lag is the batch: 0.35 to 0.6 s at the median, under 1 s at p99, from 10 to 1,000
+  transactions a second.
+- A table over `BIG_TABLE_ROWS` is applied at most every `BIG_APPLY_MS` (5 s), so its median lag was 2.8 s. Whether a
+  table is large is decided from Postgres's row count when the tables are read. The streamed table grew past 1 M rows
+  during the runs and was applied as large only after Mason's next start.
+- The stream applied at most about 4,300 rows a second there. At 10,000 rows a second the lag grew for the whole run,
+  to 3 minutes.
+- A poll's stretch works as written (`nextPollDelayMs`): at 100 M rows a poll took 32 s, and the polls came 160 s apart
+  under `sync: poll 5s`.
 
 ### A Metabase dashboard, Postgres against Mason
 

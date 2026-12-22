@@ -12,7 +12,9 @@
  * measured, every statement's answer from Mason is held equal to Postgres's, so the two are timed on the same answers.
  *
  * THE COLD MODE is the published run: `node scripts/bench-replica.ts --cold …` (scripts/bench-replica-cold.ts, its own
- * options under `--cold --help`; docs/BENCHMARK.md "The cold mode"). What follows is the warm mode.
+ * options under `--cold --help`; docs/BENCHMARK.md "The cold mode"). THE LATENCY MODE, `--latency`, measures how far
+ * behind Postgres the synced data is (scripts/bench-replica-latency.ts, `--latency --help`; docs/BENCHMARK.md "The
+ * latency mode"). What follows is the warm mode.
  *
  *   node scripts/bench-replica.ts                          # its own Postgres 18 container (bench-pg), removed at the end
  *   node scripts/bench-replica.ts --postgres postgres://…  # a Postgres someone started (its user needs CREATEDB)
@@ -1132,11 +1134,14 @@ if (process.argv[2] === "--client-worker") {
       (e: unknown) => { process.stderr.write(`bench-replica client process: ${(e as Error).stack ?? String(e)}\n`); process.exitCode = 1; });
   });
 } else if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === SCRIPT) {
-  // --cold is a mode of its own (scripts/bench-replica-cold.ts), with its own options and --help
+  // --cold and --latency are modes of their own (scripts/bench-replica-cold.ts, scripts/bench-replica-latency.ts), with
+  // their own options and --help
   const argv = process.argv.slice(2);
   const run = argv.includes("--cold")
     ? import("./bench-replica-cold.ts").then((m) => m.mainCold(argv.filter((a) => a !== "--cold")))
-    : main();
+    : argv.includes("--latency")
+      ? import("./bench-replica-latency.ts").then((m) => m.mainLatency(argv.filter((a) => a !== "--latency")))
+      : main();
   run.then((code) => { process.exitCode = code; }, (e: unknown) => {
     process.stderr.write(`bench-replica: ${e instanceof Usage ? e.message : (e as Error).stack ?? String(e)}\n`);
     process.exitCode = e instanceof Usage ? 2 : 1;
