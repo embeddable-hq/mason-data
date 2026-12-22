@@ -2123,7 +2123,8 @@ export class Sync {
   }
 
   /** whether a table's lookup by key is due a build (`checkCompaction`, on its connection): its side table over another
-   *  column than the key, its tail past its share (`lookupTail`), or a table without one not measured since
+   *  column than the key, its tail past its share (`lookupTail`), a ledger row whose side table names no column (one an
+   *  earlier Mason recorded: src/duck/key-lookup.ts `openLookups`), or a table without one not measured since
    *  `LOOKUP_REMEASURE_MS` */
   private async lookupDue(c: DuckConnection, t: AddedTable, rows: number): Promise<boolean> {
     if (!this.lookupable(t) || this.queued.has(t.source) || this.rebuildingNow?.source === t.source) return false;
@@ -2173,7 +2174,7 @@ export class Sync {
         if (this.stopped || !this.tables.has(source) || !this.lookupable(t) || this.rebuildingNow?.source === source) return false;
         this.lookupRows.add(source);
         open = true;
-        await beginBuild(w, c, source, target, column);
+        await beginBuild(w, c, source, target);
         return true;
       });
       if (!begun) { open = false; return; }

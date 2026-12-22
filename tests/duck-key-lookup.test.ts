@@ -53,6 +53,11 @@ const schema: PgSchema = {
 /** three row groups and a part, so the table's end can be deleted whole */
 const ROWS = 400_000;
 
+/** a build begun as the sync begins one (`beginBuild`). The column is passed too: src/ before the swap recorded it
+ *  read it here, so this file's tests run there (scripts/fails-without.ts) */
+const begin = (l: Lookup, w: unknown, c: unknown, source: string, target: string, column: string): Promise<bigint> =>
+  (l.beginBuild as unknown as (...a: unknown[]) => Promise<bigint>)(w, c, source, target, column);
+
 async function lookup(): Promise<Lookup> {
   try { return await import("../src/duck/key-lookup.ts"); }
   catch (e) { assert.fail(`src/duck/key-lookup.ts does not load: there is no lookup by key through a side table (${(e as Error).message})`); }
@@ -115,7 +120,7 @@ async function build(source: string, column: string, during: () => Promise<void>
   let open = false;
   try {
     open = true;
-    await l.beginBuild(store.writer, c, source, target(source), column);
+    await begin(l, store.writer, c, source, target(source), column);
     const entries = await l.fillBuilt(c, source, target(source), column, async (sql) => { await c.run(sql); });
     open = false;
     await during();
@@ -403,7 +408,7 @@ test("a write by key of at most 50 keys finds its rows through the side table an
       let open = false;
       try {
         open = true;
-        await l.beginBuild(raw, c, "public.w", W_TARGET, "id");
+        await begin(l, raw, c, "public.w", W_TARGET, "id");
         const entries = await l.fillBuilt(c, "public.w", W_TARGET, "id", async (sql) => { await c.run(sql); });
         open = false;
         await during();
@@ -540,7 +545,8 @@ interface Col { name: string; type: string; duck: string }
  * `public.expected` holds the rows it must hold, written by plain SQL. A row is its columns' texts as the source sends
  * them. Each write answers which way it found the rows it replaces: through the side table, or by the join.
  */
-async function keyedTable(file: string, table: string, cols: readonly Col[], fill: string, key: string) {
+async function keyedTable(file: string, table: string, cols: readonly Col[], fill: string, key: string,
+  opts: { builtOver?: string; beforeOpen?: (raw: { run: (sql: string) => Promise<unknown>; runAndReadAll: DuckStore["writer"]["runAndReadAll"] }) => Promise<void> } = {}) {
   const l = await lookup();
   const ws = await DuckStore.open(path.join(dir, file), () => undefined, { memoryLimit: "512MB" });
   const slot = { slot: `mason_${table}`, publication: `mason_${table}`, owned: true };
@@ -569,7 +575,7 @@ async function keyedTable(file: string, table: string, cols: readonly Col[], fil
     let open = false;
     try {
       open = true;
-      await l.beginBuild(raw, c, source, target, column);
+      await begin(l, raw, c, source, target, column);
       const entries = await l.fillBuilt(c, source, target, column, async (sql) => { await c.run(sql); });
       open = false;
       await during();
@@ -577,7 +583,8 @@ async function keyedTable(file: string, table: string, cols: readonly Col[], fil
     } catch (e) { await l.abandonBuild(c, source, open); throw e; }
     finally { c.closeSync(); }
   };
-  await build(key);
+  await build(opts.builtOver ?? key);
+  await opts.beforeOpen?.(raw);
   const sync = make();
   await sync.open();
   await sync.stop();
@@ -639,6 +646,8 @@ async function keyedTable(file: string, table: string, cols: readonly Col[], fil
       await same(`the poll: ${what}`);
       return route;
     },
+    /** the column the sync says the side table holds, which the listener routes a lookup by (`CopyState.lookup`) */
+    routed: (): string | null => sync.state().find((x) => x.source === source)?.lookup?.column ?? null,
     /** whether the sync finds the side table due a build (`lookupDue`, as its check every 10 minutes asks) */
     due: async (): Promise<boolean> => {
       const c = await ws.instance.connect();
@@ -690,8 +699,40 @@ test("a side table over a column that is no longer the table's key is searched b
     await t.build("cu", async () => {
       assert.deepEqual(await t.stream(await Promise.all([17, 18, 19].map((i) => row(i, -i))), "during the build over cu"), { side: false, join: true });
     });
-    assert.equal(await t.one(`SELECT key_column FROM ${t.l.lookupLedger()} WHERE source = 'public.m'`), "cu");
+    assert.equal(await t.one(`SELECT built_column FROM ${t.l.lookupLedger()} WHERE source = 'public.m'`), "cu");
     assert.deepEqual(await t.stream(await Promise.all([20, 21, 22].map((i) => row(i, -i))), "after the build over cu"), { side: true, join: false });
     assert.deepEqual(await t.poll(await Promise.all([17, 23, 24].map((i) => row(i, -i))), "after the build over cu"), { side: true, join: false });
+  } finally { await t.close(); }
+});
+
+test("a side table whose ledger an earlier Mason wrote is trusted by no write and no lookup until it is built again: its key_column named a build begun over another column, never swapped", { timeout: 300_000 }, async () => {
+  // AS AN EARLIER MASON LEFT IT: the side table built over `id`, then the key moved to `cu` and a build over `cu` began
+  // and ended before its swap (a stop, a crash, a failure). That Mason wrote `key_column = 'cu'` as the build began, and
+  // nothing undid it, so its ledger names `cu` while the side table holds `id`'s values
+  const t = await keyedTable("earlier.db", "e", [{ name: "id", type: "uuid", duck: "UUID" }, { name: "cu", type: "uuid", duck: "UUID" }, { name: "ci", type: "integer", duck: "INTEGER" },
+    { name: "n", type: "integer", duck: "INTEGER" }], "SELECT md5(i::VARCHAR)::UUID, md5('c' || i::VARCHAR)::UUID, 1000000 + i, i FROM range(300000) r(i)", "cu", {
+    builtOver: "id",
+    beforeOpen: async (raw) => {
+      const ledger = `${MASON_SCHEMA}.key_lookups`;
+      const [covered, entries] = (await raw.runAndReadAll(`SELECT covered, entries FROM ${ledger} WHERE source = 'public.e'`)).getRowsJS()[0]!;
+      await raw.run(`DROP TABLE ${ledger}`);
+      await raw.run(`CREATE TABLE ${ledger} (source VARCHAR PRIMARY KEY, key_column VARCHAR, covered BIGINT, floor BIGINT, built_at TIMESTAMPTZ, build_seconds DOUBLE, entries BIGINT, spread DOUBLE, row_groups BIGINT)`);
+      await raw.run(`INSERT INTO ${ledger} VALUES ('public.e', 'cu', ${covered}, NULL, now() - INTERVAL 1 HOUR, 1, ${entries}, NULL, NULL)`);
+      await raw.run("CHECKPOINT");
+    },
+  });
+  const row = async (i: number, n: number): Promise<string[]> => [String(await t.one(`SELECT md5(${i}::VARCHAR)::UUID::VARCHAR`)), String(await t.one(`SELECT md5('c' || ${i}::VARCHAR)::UUID::VARCHAR`)),
+    String(1000000 + i), String(n)];
+  try {
+    // the rows of n = 5 to 34 updated by `cu`, under the stream and the poll: each replaces its own row, by the join
+    assert.deepEqual(await t.stream(await Promise.all(Array.from({ length: 15 }, (_, j) => row(5 + j, -5 - j))), "updates by cu over an earlier Mason's ledger"), { side: false, join: true });
+    assert.deepEqual(await t.poll(await Promise.all(Array.from({ length: 15 }, (_, j) => row(20 + j, -20 - j))), "updates by cu over an earlier Mason's ledger"), { side: false, join: true });
+    // no lookup is routed through it: by `cu`, the listener would find no row
+    assert.equal(t.routed(), null, "the side table an earlier Mason recorded names no column");
+    // it is due a build at once, and once built over the key it is searched again
+    assert.equal(await t.due(), true, "a side table that names no column is due a build");
+    await t.build("cu");
+    assert.equal(await t.one(`SELECT built_column FROM ${t.l.lookupLedger()} WHERE source = 'public.e'`), "cu");
+    assert.deepEqual(await t.poll(await Promise.all([40, 41, 42].map((i) => row(i, -i))), "after the build over cu"), { side: true, join: false });
   } finally { await t.close(); }
 });

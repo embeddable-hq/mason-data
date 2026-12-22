@@ -39,12 +39,15 @@
  * lookup finds: a write that adds rows without lowering it first leaves two rows of one key once a later write
  * replaces one of them, until the table is synced again whole.
  *
- * WHICH COLUMN THE SIDE TABLE HOLDS is the ledger's `key_column`, set at the swap that put the side table in place
+ * WHICH COLUMN THE SIDE TABLE HOLDS is the ledger's `built_column`, set at the swap that put the side table in place
  * (`swapBuilt`), never at a build's beginning: until its swap the side table is the one built before, over the column
  * built before. A table's key can move to another column without a whole sync (a sources file's `key:`, or the
  * database's primary key moved, the columns unchanged). Its side table then still holds the old column's values, true
  * of that column: a lookup by it is still routed (src/duck/sync.ts `lookupBuilt`), but no write by key searches it, and
- * it is due a build over the key (`lookupDue`).
+ * it is due a build over the key (`lookupDue`). An earlier Mason wrote its `key_column` as a build BEGAN and left it
+ * when the build ended unswapped (a stop, a crash, a failure), so it may name a column its side table does not hold.
+ * It is never read: the open drops it (`openLookups`), and a side table of such a store holds no column the ledger
+ * names, so no lookup and no write by key reads it until it is built again, at once (`lookupDue`).
  */
 import type { DuckConnection } from "./executor.ts";
 import type { TreeValue } from "./pgtree.ts";
@@ -85,15 +88,19 @@ export const targetOf = (source: string): string => { const at = source.indexOf(
 export const lookupKeyType = (type: string): boolean => KEY_TYPES.test(type);
 
 /** The ledger, made at the open; a build a stop or a crash cut short is dropped, and its `floor` forgotten (no build
- *  runs at an open). Answers the tables whose side table is built, by source, with their key column. */
+ *  runs at an open). Answers the tables whose side table is built, by source, with the column it holds: only one a
+ *  swap of this Mason's recorded (`built_column`). An earlier Mason's `key_column` is dropped unread (the module's
+ *  header), so its side tables name no column until each is built again. */
 export async function openLookups(w: DuckConnection): Promise<Map<string, string>> {
-  await w.run(`CREATE TABLE IF NOT EXISTS ${lookupLedger()} (source VARCHAR PRIMARY KEY, key_column VARCHAR, covered BIGINT, floor BIGINT, built_at TIMESTAMPTZ, ` +
+  await w.run(`CREATE TABLE IF NOT EXISTS ${lookupLedger()} (source VARCHAR PRIMARY KEY, built_column VARCHAR, covered BIGINT, floor BIGINT, built_at TIMESTAMPTZ, ` +
     `build_seconds DOUBLE, entries BIGINT, spread DOUBLE, row_groups BIGINT)`);
+  await w.run(`ALTER TABLE ${lookupLedger()} ADD COLUMN IF NOT EXISTS built_column VARCHAR`);
+  await w.run(`ALTER TABLE ${lookupLedger()} DROP COLUMN IF EXISTS key_column`);
   await w.run(`UPDATE ${lookupLedger()} SET floor = NULL WHERE floor IS NOT NULL`);
   const left = (await w.runAndReadAll(`SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND starts_with(table_name, $2) AND ends_with(table_name, $3)`,
     [MASON_SCHEMA, SIDE_PREFIX, NEXT_SUFFIX])).getRowsJS() as Array<[string]>;
   for (const [name] of left) await w.run(`DROP TABLE IF EXISTS ${MASON_SCHEMA}.${ident(name)}`);
-  const built = (await w.runAndReadAll(`SELECT source, key_column FROM ${lookupLedger()} WHERE built_at IS NOT NULL`)).getRowsJS() as Array<[string, string]>;
+  const built = (await w.runAndReadAll(`SELECT source, built_column FROM ${lookupLedger()} WHERE built_at IS NOT NULL AND built_column IS NOT NULL`)).getRowsJS() as Array<[string, string]>;
   return new Map(built);
 }
 
@@ -175,7 +182,7 @@ export async function keyedRowids(w: Pick<DuckConnection, "runAndReadAll">, sour
   // `covered` and the key's type, as the side table holds it (built from the table's own column), only while the side
   // table is over the table's key now
   const r = (await w.runAndReadAll(`SELECT l.covered, (SELECT typeof(s.k) FROM ${sideTableOf(source)} AS s LIMIT 1) FROM ${lookupLedger()} AS l ` +
-    `WHERE l.source = $1 AND l.key_column = $2 AND l.built_at IS NOT NULL`, [source, column])).getRowsJS()[0] as [bigint, string | null] | undefined;
+    `WHERE l.source = $1 AND l.built_column = $2 AND l.built_at IS NOT NULL`, [source, column])).getRowsJS()[0] as [bigint, string | null] | undefined;
   if (r === undefined || r[0] <= 0n || r[1] === null) return null;
   const [covered, type] = r;
   const k = ident(named);
@@ -219,13 +226,14 @@ export async function lookupTail(c: Pick<DuckConnection, "runAndReadAll">, sourc
 /**
  * A SIDE TABLE BUILT, step one, ON THE WRITER'S TURN (the caller's, so no write runs): the ledger's row made or kept,
  * its `floor` set to the table's rows' end now, and the build's transaction begun on `c` (the rebuilds' connection)
- * with its snapshot taken now, by reading that same end in it. The caller then runs `fillBuilt` off the turn.
+ * with its snapshot taken now, by reading that same end in it. The caller then runs `fillBuilt` off the turn. The
+ * column built over is recorded only at the swap (`swapBuilt`), so a build that ends before it records nothing.
  */
-export async function beginBuild(w: Pick<DuckConnection, "run" | "runAndReadAll">, c: Pick<DuckConnection, "run" | "runAndReadAll">, source: string, target: string, column: string): Promise<bigint> {
+export async function beginBuild(w: Pick<DuckConnection, "run" | "runAndReadAll">, c: Pick<DuckConnection, "run" | "runAndReadAll">, source: string, target: string): Promise<bigint> {
   const end = BigInt((await w.runAndReadAll(`SELECT coalesce(max(rowid), -1) + 1 FROM ${target} WHERE rowid < ${MAX_ROW_ID}`)).getRowsJS()[0]![0] as bigint);
   // the column a side table already in place holds stays its own until the swap (the module's header)
-  await w.run(`INSERT INTO ${lookupLedger()} (source, key_column, covered, floor) VALUES ($1, $2, 0, $3) ON CONFLICT (source) DO UPDATE SET floor = excluded.floor`,
-    [source, column, end]);
+  await w.run(`INSERT INTO ${lookupLedger()} (source, covered, floor) VALUES ($1, 0, $2) ON CONFLICT (source) DO UPDATE SET floor = excluded.floor`,
+    [source, end]);
   await c.run("BEGIN TRANSACTION");
   // its snapshot: the same rows the writer sees, as nothing writes on this turn
   const seen = BigInt((await c.runAndReadAll(`SELECT coalesce(max(rowid), -1) + 1 FROM ${target} WHERE rowid < ${MAX_ROW_ID}`)).getRowsJS()[0]![0] as bigint);
@@ -267,7 +275,7 @@ export async function swapBuilt(w: Pick<DuckConnection, "run" | "runAndReadAll">
     const covered = r[0];
     await w.run(`DROP TABLE IF EXISTS ${sideTableOf(source)}`);
     await w.run(`ALTER TABLE ${nextTableOf(source)} RENAME TO ${ident(`${SIDE_PREFIX}${source}`)}`);
-    await w.run(`UPDATE ${lookupLedger()} SET key_column = $7, covered = $2, floor = NULL, built_at = now(), build_seconds = $3, entries = $4, spread = $5, row_groups = $6 WHERE source = $1`,
+    await w.run(`UPDATE ${lookupLedger()} SET built_column = $7, covered = $2, floor = NULL, built_at = now(), build_seconds = $3, entries = $4, spread = $5, row_groups = $6 WHERE source = $1`,
       [source, covered, facts.seconds, facts.entries, facts.spread?.perKey ?? null, facts.spread?.rowGroups ?? null, facts.column]);
     await w.run("COMMIT");
     return covered;

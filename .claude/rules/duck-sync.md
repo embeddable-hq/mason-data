@@ -332,11 +332,14 @@ paths:
   holds it equal to a key the batch stages, both ways**: a key is its text cast back, and a timestamptz's text is
   written in the session's zone in whole minutes (Dublin's 1900 offset is -00:25:21), so its constant was another
   instant, and the review deleted another row in its place. A batch whose constants are not exactly its keys joins.
-  **Only a side table over the table's key now is searched**: the ledger's `key_column`, set at the swap, never at a
+  **Only a side table over the table's key now is searched**: the ledger's `built_column`, set at the swap, never at a
   build's beginning. A key moved to another column without a whole sync (a `key:`, a primary key moved) searched the
   old column's side table with the new column's values, and kept the old rows. Such a side table is due a build at
-  once (`lookupDue`). DETECTOR: `tests/duck-key-lookup.test.ts` "a write by key of at most 50 keys", "compares only
-  keys the engine reads back" and "no longer the table's key".
+  once (`lookupDue`). **A store an earlier Mason wrote names no column until its side table is built again**: that
+  Mason set `key_column` as a build began and left it when the build ended unswapped, so it could name a column its
+  side table does not hold. The open drops it unread (`openLookups`). No write and no lookup reads that side table,
+  and it is due a build at once. DETECTOR: `tests/duck-key-lookup.test.ts` "a write by key of at most 50 keys",
+  "compares only keys the engine reads back", "no longer the table's key" and "an earlier Mason wrote".
 - **A key is written by only while the database enforces it, asked at every read that writes by it** (`keyNotHeld`,
   src/cdc/key-held.ts; issue 1027: a `key:` whose unique index was dropped while Mason ran let two rows share a key, and
   a poll deleted both synced rows and inserted only the one it read). Every key column NOT NULL and a valid, whole-table

@@ -45,11 +45,15 @@ The next release's notes, gathered here until its `v<version>.md` is written: a 
 - **A small change to a large table is applied faster when Mason keeps a sorted list of the table's keys.** Mason
   keeps one for lookups by key on a table whose key values are spread through it, such as a random UUID. When a poll
   or the stream writes 50 rows or fewer of such a table, Mason finds the synced rows they replace in that list. It no
-  longer reads the table's whole key column for them. Larger changes are applied as before. You don't need to do
-  anything.
+  longer reads the table's whole key column for them. Larger changes are applied as before. After the upgrade, Mason
+  builds each such list once more, in the background. Until it has, lookups by key and changes to that table read the
+  table itself, as they would without a list. You don't need to do anything.
 
 ## What was wrong and is now right
 
+- **A lookup by key now finds its row after a table's key moved to another column.** This happened when the key moved
+  while Mason ran, and a stop, a crash or a failure cut short the build of the table's new sorted list of keys.
+  Afterwards, a lookup by the new key could answer no row or fail. Now Mason builds that list again before it uses it.
 - **A whole row of a table an outer join leaves unmatched is now NULL, as in Postgres.** In `a LEFT JOIN b`, a row of
   `a` with no match read `row_to_json(b)` as `{"id":null,…}` and `b::text` as `(,)`. Both are now NULL. So are
   `to_json(b)`, `to_jsonb(b)`, `b` itself, and the element `json_agg(b)` adds. It holds for a RIGHT and a FULL JOIN, a

@@ -1102,9 +1102,17 @@ constants against the staged keys, and a batch that fails the check joins. A tex
 Only a side table over the table's key now is searched. A table's key can move to another column without a whole sync
 (a `key:` in the sources file, or the database's primary key moved, with the columns unchanged). The review found its
 side table, over the old column, searched with the new column's values: the old rows were never deleted, or the cast
-failed and nothing was written. So the ledger's `key_column` is set at the swap that puts a side table in place, never
-at a build's beginning, and a write searches the side table only when that column is the key. Such a side table still
-routes a lookup by its own column, and is due a build over the key at once.
+failed and nothing was written. So the ledger's `built_column` is set at the swap that puts a side table in place,
+never at a build's beginning, and a write searches the side table only when that column is the key. Such a side table
+still routes a lookup by its own column, and is due a build over the key at once.
+
+The second review found the same in a store an earlier Mason wrote. That Mason wrote its `key_column` when a build
+began, and nothing undid it when the build ended before its swap (a stop, a crash, a failed build). So after a key
+moved, its ledger could name the new column while the side table held the old one. Opened by this code, 30 updates
+left 30 old rows beside their new ones, and a lookup by the new key found no row. The record can't be told right from
+wrong, so it is not read. The column is named `built_column` and only a swap writes it. The open drops `key_column`
+unread, so such a side table names no column. No write and no lookup reads it, and it is due a build at once, which
+names the key.
 
 It raises the stake of the invariant. A missed `lowerCovered` no longer only makes a lookup miss a row. It leaves two
 rows of one key, the old one never deleted, until the table is synced again whole. The PR's numbers, measured on its
