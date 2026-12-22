@@ -97,6 +97,7 @@ import { compressionClause, distinctRows, exactLength, isTextType, needsDistinct
 import { errorCode, errorText, maskPasswordKeyword, messageOf } from "../lib/secret-mask.ts";
 import { BIG_TABLE_ROWS, intervalOf, msText, syncedText, syncText, syncWords, type PolledSync, type TableSync } from "../lib/table-sync.ts";
 import { relationKey } from "../lib/relation-key.ts";
+import { oneLine } from "../lib/one-line.ts";
 
 /** how a run keeps its copies current: each table as its `sync:` says (`poll`; a table with none — a test's — polled at
  *  the run's interval), each as its `sync:` says with a table with none streamed (`replication`: a test's run of the
@@ -3957,7 +3958,7 @@ export class Sync {
     this.switchWaitSaid = null;
     // a named publication's gaps are found again under the new one (`verifyPublication`)
     this.unpublished.clear();
-    this.log(`reading publication ${next.publication}${next.owned ? ", Mason's own" : ", read as it is, never altered"}, from now on`);
+    this.log(`reading publication ${oneLine(next.publication)}${next.owned ? ", Mason's own" : ", read as it is, never altered"}, from now on`);
     return null;
   }
 

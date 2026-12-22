@@ -55,7 +55,7 @@ export const PUBLICATION_USAGE = `usage: mason publication [<name>] [--json]
 export const PUBLICATION: CommandSpec & { needs: "project" } = {
   needs: "project",
   name: "publication",
-  summary: "name the publication Live reads where Mason can't make its own: mason publication mason_app (alone: the choices)",
+  summary: "name the publication replication reads, where Mason can't make its own: mason publication mason_app (alone: the choices)",
   usage: PUBLICATION_USAGE,
   options: { json: { type: "boolean" } },
   json: ["file", "now", "naming", "tables", "publications", "create", "publication", "already", "check", "switch", "next"],
@@ -132,10 +132,10 @@ function listed(o: PublicationOffer, json: boolean, up: boolean): number {
   const total = o.tables.length;
   const w = Math.max(0, ...o.publications.map((p) => p.name.length));
   const rows = o.publications.map((p) => `  ${s.cyan(p.name.padEnd(w))}   ${s.dim(`${p.allTables ? "FOR ALL TABLES" : `carries ${p.carries.length} of the ${total} added ${total === 1 ? "table" : "tables"}`} · ` +
-    `publishes ${publishWords(p.publish)}${p.publishesChanges ? "" : " (Live needs insert, update and delete)"}`)}`);
-  const now = o.now === null ? "None is named: Mason makes its own where it can." : `Named now: ${o.now.name}${o.now.from === "env" ? " (from PG_PUBLICATION)" : ""}.`;
+    `publishes ${publishWords(p.publish)}${p.publishesChanges ? "" : " (replication needs insert, update and delete)"}`)}`);
+  const now = o.now === null ? "None is named. Mason makes its own where it can, but not on a read replica, or for tables its user doesn't own." : `Named now: ${o.now.name}${o.now.from === "env" ? " (from PG_PUBLICATION)" : ""}.`;
   const lines = [s.bold(o.publications.length ? `The database's publications (${o.publications.length}):` : "The database has no publication yet."), ...rows, "", now];
-  if (!o.naming.allowed) lines.push(`It can't be named here: ${o.naming.message}. ${o.naming.fix}.`);
+  if (!o.naming.allowed) lines.push(`It can't be named here: ${o.naming.message}. ${o.naming.fix.charAt(0).toUpperCase()}${o.naming.fix.slice(1)}.`);
   if (o.create.sql !== null) lines.push("", `To make one for the added tables, run this as their owner, on the primary:`, "", `  ${o.create.sql}`);
   else lines.push("", "No added table can be read through a publication yet: mason add <table> adds one.");
   if (!up) lines.push("", "Mason is not running: mason start reads the publication named.");

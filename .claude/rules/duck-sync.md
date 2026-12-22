@@ -300,7 +300,12 @@ paths:
   object Mason creates). Named by `publication:` at the top of the sources file (`${PG_PUBLICATION}` allowed, read by
   `readSource`), else `PG_PUBLICATION` (`namedPublication`) — never the one a
   start recorded, read silently: a replicating file that names none over a recorded one is refused before anything is
-  made (`recordRefusal`), and the literal `publication: null` asks for Mason's own on purpose (refused beside a set `PG_PUBLICATION`); **a start that
+  made (`recordRefusal`), and the literal `publication: null` asks for Mason's own on purpose (refused beside a set `PG_PUBLICATION`). **A start and a run up whose sources file
+  is read again decide which publication they read in ONE place** (`publicationToRead`, src/cli/replication-mode.ts;
+  issue 1247 names one from the web page and `mason publication`): a file the start would refuse switches a run up to
+  nothing, which keeps reading its publication and says the refusal (the review of PR 1248: a `publication:` line taken
+  out by hand switched it to Mason's own, and on a standby left the table failed). **A start, or a run up switched so
+  (`Sync.usePublication`, at its next pass), that
   reads another publication than the record (Mason's own → named, named → own, named → named) drops the SLOT, verified
   gone, with Mason's own publication when that was the one read, before the record moves (`staleReplication`; issue
   893: a slot resumed under a new publication decodes a transaction open across its creation without it — Postgres 18

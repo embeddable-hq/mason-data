@@ -725,12 +725,13 @@ const pubAnchor = (from) => from === "" ? { anchor: SYNC_ALL_ID, orAnchor: "" } 
  */
 export function nameOfferLine(name, from, saving = false) {
   if (!name) return "";
-  if (!name.allowed) return `<p class="note name-pub">${esc(`You can't name a publication here: ${name.message}. ${name.fix}.`)}</p>`;
+  if (!name.allowed) return `<p class="note name-pub">${esc(`You can't name a publication here: ${name.message}. ${upFirst(name.fix)}.`)}</p>`;
   return `<p class="note name-pub">${esc("Live needs a publication that carries the tables. If the tables' owner made one, you can name it here.")} ` +
     `${button("Name a publication…", { namePublication: from }, "small", { disabled: saving })}</p>`;
 }
 
 /** What a publication publishes, in words: "insert, update and delete". */
+const upFirst = (t) => `${t.charAt(0).toUpperCase()}${t.slice(1)}`;
 const publishWords = (p) => p.length === 0 ? "nothing" : p.length === 1 ? p[0] : `${p.slice(0, -1).join(", ")} and ${p[p.length - 1]}`;
 
 /** One table and the SQL its owner runs, as a list item. */
@@ -775,7 +776,7 @@ export function renderNamePublication(o, review, ui = {}) {
   const cancel = button("Cancel", { cancelPublication: "", popClose: "" }, "small", { disabled: saving });
   if (o === null) return `<p class="dim">Reading your database's publications…</p>${cancel}`;
   if ("failure" in o) return `${renderFailure(o.failure)}${cancel}`;
-  if (!o.naming.allowed) return `<p class="note">${esc(`You can't name a publication here: ${o.naming.message}. ${o.naming.fix}.`)}</p>${cancel}`;
+  if (!o.naming.allowed) return `<p class="note">${esc(`You can't name a publication here: ${o.naming.message}. ${upFirst(o.naming.fix)}.`)}</p>${cancel}`;
   if (step === "review") {
     const back = button("Back", { backPublication: "" }, "small", { disabled: saving });
     if (review === null) return `<p class="dim">Checking the publication…</p><p class="pop-actions">${back} ${cancel}</p>`;
@@ -798,7 +799,7 @@ export function renderNamePublication(o, review, ui = {}) {
     `<pre class="sql"><code>${esc(o.create.sql)}</code></pre>` : "";
   return `<form class="pick syncpick pub-choose" data-pub-form="" autocomplete="off">` +
     `<fieldset><legend>The publication Live reads</legend>` +
-    `<p class="note">${esc("Mason can't make its own publication here. Choose one the tables' owner made, or name one they are about to make.")}</p>` +
+    `<p class="note">${esc("Choose a publication the tables' owner made, or name one they are about to make.")}</p>` +
     `${o.publications.length ? "" : `<p class="dim">${esc("Your database has no publication yet.")}</p>`}` +
     `<div class="radios">${pubs.join("")}${other}</div>${create}</fieldset>` +
     `${button("Review", {}, "primary small", { submit: true })} ${cancel}</form>`;

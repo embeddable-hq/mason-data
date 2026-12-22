@@ -81,6 +81,9 @@ export function publicationNameProblem(name: string, own: string): string | null
   if (name !== name.trim()) return "a publication's name has no space before or after it";
   // a control character or a line break is never part of a name a person means, and would break the file's line
   if (/[\u0000-\u001f\u007f]/.test(name)) return "a publication's name holds no control character or line break";
+  // a backslash is an escape in a SQL literal on a database with standard_conforming_strings off, where the checks'
+  // quoting would end the literal early (the review of PR 1248)
+  if (name.includes("\\")) return `${JSON.stringify(name)} holds a backslash, which Mason does not take in a publication's name`;
   if (name.includes("$")) return `${JSON.stringify(name)} holds a $: the sources file reads \${NAME} as a variable, so a publication's name has none`;
   if (Buffer.byteLength(name, "utf8") > PG_NAME_BYTES) return `${JSON.stringify(name.slice(0, 80))} is longer than ${PG_NAME_BYTES} bytes, the most a name in Postgres can be`;
   if (name === own) return `${name} is the name of Mason's own publication, which Mason makes itself where it can. Name one the tables' owner made`;

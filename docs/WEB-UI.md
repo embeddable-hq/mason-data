@@ -1054,7 +1054,8 @@ The sources file's top `sync:`, which every table follows unless its entry says 
 
 Where Mason can't make its own publication, Live reads one the tables' owner made, named by `publication: <name>` at
 the top of the sources file (issue 1247). `mason publication` asks these routes while Mason runs. Each reads the
-database's catalog alone (`pg_publication`, `pg_publication_tables`), over one connection, and writes nothing there.
+database's catalog alone (the publications, the tables they carry, and the columns and replica identity of the added
+tables), over one connection, and writes nothing there.
 A table's Sync choice and `GET /api/sync-all` carry `live.name` where a refused check named `publication` keeps Live
 from being chosen: `{ allowed: true }`, or `{ allowed: false, message, fix }`.
 

@@ -125,6 +125,24 @@ export function recordRefusal(cfg: Pick<ProjectConfig, "changes" | "publication"
 }
 
 /**
+ * THE PUBLICATION A RUN READS, decided in ONE place for a start and for a run that reads its sources file again
+ * (src/cli/dev.ts; issue 1247): what the record and the file say is refused first (`recordRefusal`), and only then is
+ * the publication the file or `PG_PUBLICATION` names read, else Mason's own. A run up that meets a refusal keeps the
+ * publication it reads and says the refusal, which the next start refuses the same way: a `publication:` line taken
+ * out by hand never switches a running Mason to a publication of its own (the review of PR 1248: it dropped the slot,
+ * and on a standby its CREATE PUBLICATION failed). What the switch drops is `staleReplication`'s, at the start and in
+ * the sync alike.
+ */
+export function publicationToRead(cfg: Pick<ProjectConfig, "name" | "changes" | "publication" | "replication">, source: string,
+  file: Pick<SourceFile, "sync" | "tables" | "publication"> & { publicationName: string | null }, env: NodeJS.ProcessEnv, shown: string,
+  cmd: "mason start" | "mason serve"): { refused: Failure } | { named: { name: string; from: "file" | "env" } | null; repl: ProjectReplication } {
+  const refused = recordRefusal(cfg, file, env, shown, cmd);
+  if (refused !== null) return { refused };
+  const named = namedPublication(file, env);
+  return { named, repl: projectReplication(cfg.name, source, named?.name ?? null) };
+}
+
+/**
  * Whether the developer's database can be read by replication: what refuses it (wal_level, the role — REPLICATION, a
  * superuser, or RDS's rds_replication membership, as `replicationChecks` reads them — a free slot and WAL sender, a
  * standby before 16, and a standby with no publication named: Mason cannot make its own there), and what is only worth
