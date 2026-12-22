@@ -295,9 +295,9 @@ docker compose up -d
 docker compose exec mason mason user add metabase
 ```
 
-- **One container per volume.** Only one process can write the synced data. Deploy with stop-then-start (in
-  Kubernetes, `strategy: Recreate`). The synced data stays on the volume, so a deploy is a few seconds of downtime,
-  not a sync from scratch.
+- **One container per volume.** Each Mason keeps its own synced data, so give each one its own volume. Deploy with
+  stop-then-start (in Kubernetes, `strategy: Recreate`). The synced data stays on the volume, so a deploy is a few
+  seconds of downtime, not a sync from scratch.
 - **Where the data lives.** Mason keeps the synced data on the disk of the machine it runs on. To serve more people at
   once, give that machine more CPU and memory. To run Mason in several places, such as one per region, run a separate
   Mason in each. Each one syncs from your database on its own.
