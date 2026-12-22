@@ -170,6 +170,20 @@ followed close it. The icons are Lucide's (ISC), vendored whole under `src/web/v
   sends `POST /api/sync-all`, the one writer of the sources file, which reads the checks again, and what it did is said
   beside the line. Where the page may not edit the sources file, the line says the sync alone and how many tables have
   their own, dim, with no button, its title the reason.
+- **Tables**, **Name a publication…**, under Live's checks in a table's Sync choice and in the Sync for all tables
+  dialog (issue 1247): where a publication is what keeps Live from being chosen (a standby, where Mason can't make its
+  own; a table Mason's database user doesn't own; a named publication that lacks a table or doesn't exist). It opens a
+  dialog that reads `GET /api/publication`: the database's publications, each with whether it is for all tables or how
+  many of the added tables it carries, and what it publishes (Live needs insert, update and delete). The person ticks
+  one, or types the name of one the tables' owner is about to make. The dialog shows the `CREATE PUBLICATION` for the
+  added tables, the one Mason's own setup writes, to run as their owner on the primary. Review reads
+  `GET /api/publication?name=…`: what the name carries, each added table it lacks with its
+  `ALTER PUBLICATION … ADD TABLE …`, and, where tables are Live already through another publication, that the slot is
+  made again and each of them read once whole, with its size. Save sends `POST /api/publication`, which writes
+  `publication: <name>` at the top of the sources file and checks the name again. The run reads the new publication
+  at once, with no restart. Where the file reads the name from a variable (`publication: ${NAME}`), or names none while
+  `PG_PUBLICATION` is set, the page offers nothing and says to set the variable. Where the page may not edit the
+  sources file, it says why. `mason publication` does the same from the command line.
 - **Tables**, an added table's **sync**, in its Sync column (`Off`, `Every 5 minutes`, `Live (replication)`, as the run
   keeps it now: `/api/state` `tables[].kept`; `Sync: Off` in the note, where the column gave way), with where it comes
   from on a line under it: `all tables` when its entry has no `sync:` of its own and it follows the sources file's
@@ -578,8 +592,8 @@ listens, and every browser connection crosses that one ssh connection as frames 
   Anything but `0` or `1` refuses the start; `mason start` refuses it.
 - **A read-only page that still edits its tables: `MASON_UI_READ_ONLY_ALLOW=tables`.** For a page embedded in a site
   that does the rest itself (its users, say), `MASON_UI_READ_ONLY=1` beside it keeps the Tables page's Add, Columns…,
-  Name its key…, Remove, Sync now and Sync for all tables, and the Overview's Add a table. The server lets through
-  exactly those routes (`POST /api/pick`, `POST /api/remove`, `POST /api/sync`, `POST /api/sync-all`) and refuses every other change of the page as before — a
+  Name its key…, Remove, Sync now, Sync for all tables and Name a publication…, and the Overview's Add a table. The server lets through
+  exactly those routes (`POST /api/pick`, `POST /api/remove`, `POST /api/sync`, `POST /api/sync-all`, `POST /api/publication`) and refuses every other change of the page as before — a
   user added, disabled, enabled or removed, a statement cancelled, a share, a route added later — with "the web page is
   read-only here" and a `why` that says what is still allowed; the pages for those still say why they offer nothing,
   and `/api/state` says `pageReadOnlyAllow: ["tables"]`. `MASON_PROJECT_READONLY=1` still wins: a project deployed as
@@ -1035,6 +1049,31 @@ The sources file's top `sync:`, which every table follows unless its entry says 
   `already` (nothing written) and `state`. Refused as an add is: `400` `usage` for a wrong body, `409` `refused` where
   the project's files are read-only, another entry fails against the database, or, for `replication`, the database's
   checks read again at the save refuse it.
+
+### Name the publication Live reads: `GET` and `POST /api/publication`
+
+Where Mason can't make its own publication, Live reads one the tables' owner made, named by `publication: <name>` at
+the top of the sources file (issue 1247). `mason publication` asks these routes while Mason runs. Each reads the
+database's catalog alone (the publications, the tables they carry, and the columns and replica identity of the added
+tables), over one connection, and writes nothing there.
+A table's Sync choice and `GET /api/sync-all` carry `live.name` where a refused check named `publication` keeps Live
+from being chosen: `{ allowed: true }`, or `{ allowed: false, message, fix }`.
+
+- `GET /api/publication`: `{ file, now, naming, tables, publications, create }`. `now` is the publication named now,
+  `{ name, from }` (`file` or `env`), or null for Mason's own. `naming` is `{ allowed: true }`, or `{ allowed: false,
+  message, fix }`. `tables` are the added tables a publication must carry. `publications` lists each publication on the
+  database but Mason's own, `{ name, allTables, publish, publishesChanges, carries }`. `create` is `{ name, sql }`, the
+  `CREATE PUBLICATION` for the added tables under a name not taken.
+- `GET /api/publication?name=app_pub`: that name checked, nothing written. `{ name, check, switch, naming, file }`.
+  `check` is `{ name, exists, refused, carries, lacks }`: `refused` is `{ problem, sql }` when it can't be read through
+  at all (it doesn't exist, or doesn't publish every change), else null; each of `lacks` is `{ table, problem, sql }`
+  with the `ALTER PUBLICATION … ADD TABLE …` its owner runs. `switch` is `{ why, tables: [{ table, rows, bytes }] }`
+  where tables already stream through another publication, else null.
+- `POST /api/publication` `{ "name": "app_pub" }`: writes `publication: app_pub` through the one writer of the sources
+  file, every other byte as it was, and the run reads it from then on. The answer is `{ saved: { publication, file,
+  already }, check, switch }`. A name that is empty, has space around it, a control character or a `$`, is over 63
+  bytes, or is Mason's own is `400` `usage`, nothing written. A file that reads the name from a variable, a set
+  `PG_PUBLICATION`, or a project whose files are read-only is `409` `refused`, with the variable to set in `fix`.
 
 ### Sync tables now: `POST /api/sync`
 

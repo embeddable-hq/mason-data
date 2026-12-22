@@ -38,7 +38,9 @@ test("two projects both answering as mason keep a slot each: the slot is the pro
   assert.notEqual(a!.publication, b!.publication);
   // the run gives the slot the project's name and everything a tool reads the other: read from the run's own lines
   const dev = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "cli", "dev.ts"), "utf8");
-  assert.match(dev, /projectReplication\(cfg\.name, src\.name,/);
+  assert.match(dev, /publicationToRead\(cfg, src\.name,/);
+  const decides = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "cli", "replication-mode.ts"), "utf8");
+  assert.match(decides, /projectReplication\(cfg\.name, source,/);
   assert.match(dev, /postgresApiUrl\(pgAddress, database,/);
 });
 
@@ -259,4 +261,32 @@ test("what the record names and this start no longer reads is dropped before the
   assert.equal(stale(own, own), null);
   assert.equal(stale(own, { ...own, owned: false }), null, "Mason's own named as such is the publication the slot read: never dropped from under it");
   assert.equal(stale(null, own), null);
+});
+
+test("the publication a run reads is decided in one place, for a start and for a run up that reads its file again: a refusal switches nothing (the review of PR 1248)", async () => {
+  const { publicationToRead } = await import("../src/cli/replication-mode.ts");
+  const { parseSourceText } = await import("../src/cli/sources.ts");
+  const file = (text: string, publicationName: string | null = null) => {
+    const f = parseSourceText(`kind: postgres\nurl: x\n${text}tables:\n  orders: { sync: replication }\n`, "app", "/p/mason/sources/app.yml");
+    assert.ok(!("problems" in f), JSON.stringify(f));
+    return { ...f, publicationName };
+  };
+  // the record as the run keeps it: streaming through app_pub
+  const cfg = { name: "shop", publication: "app_pub", replication: { slot: "mason_dev_shop_app", publication: "app_pub", owned: false } };
+  const decide = (f: ReturnType<typeof file>, env: NodeJS.ProcessEnv = {}) => publicationToRead(cfg, "app", f, env, "mason/sources/app.yml", "mason start");
+  // the line taken out by hand: refused, as the next start refuses it, never Mason's own
+  const removed = decide(file(""));
+  assert.ok("refused" in removed, JSON.stringify(removed));
+  assert.equal(removed.refused.message, "this project reads publication app_pub, and mason/sources/app.yml does not name it");
+  // publication: null on purpose: Mason's own
+  const own = decide(file("publication: null\n"));
+  assert.deepEqual("repl" in own ? own.repl : own, { publication: "mason_dev_shop_app", slot: "mason_dev_shop_app", owned: true });
+  // publication: null beside PG_PUBLICATION: refused
+  assert.ok("refused" in decide(file("publication: null\n"), { PG_PUBLICATION: "other_pub" }));
+  // another name written: read from now on
+  const other = decide(file("publication: other_pub\n", "other_pub"));
+  assert.deepEqual("repl" in other ? [other.named, other.repl] : other, [{ name: "other_pub", from: "file" }, { publication: "other_pub", slot: "mason_dev_shop_app", owned: false }]);
+  // the line taken out, PG_PUBLICATION naming it: read through the environment
+  const env = decide(file(""), { PG_PUBLICATION: "app_pub" });
+  assert.deepEqual("repl" in env ? env.named : env, { name: "app_pub", from: "env" });
 });

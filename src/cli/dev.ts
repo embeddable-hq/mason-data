@@ -50,6 +50,8 @@ import { newToken } from "./security.ts";
 import { alive, liveRun, processStart } from "./runs.ts";
 import { DEMO_DIR, DUCK_FILE, projectReadOnlySetting, projectSource, projectWriteRefusal, startSettingRefusal, theProject, writeConfig, type PostgresListener, type ProjectConfig } from "./project.ts";
 import { boundedLiveChecks } from "./sync-choice.ts";
+import { boundedRead } from "./publication-name.ts";
+import type { PgConnection } from "../cdc/pg-wire.ts";
 import { closedWithin, closingOnce, DEMO_STILL_CLOSING, demoChanges, demoChangesRefusal, demoPort, demoSettings, openDemo } from "./demo.ts";
 import { postgresApiUrl, readPgTls, type PgListenerSettings } from "../api/postgres/listener.ts";
 import { connectDatabase } from "../lib/database-name.ts";
@@ -76,7 +78,8 @@ import { pgIdent } from "../cdc/pg-wire.ts";
 import { listenerLogins, LiveUsers, readUsers, USERS_FILE } from "../duck/users.ts";
 import { exampleRole, LiveRoles, missingAttributesText, noRoleWayOut, readRoles, resolveRoles, rolesDefaultLine, rolesFile, usersMissingAttributes, usersWithNoRole, usersWithoutRole } from "./roles.ts";
 import { READY_LINE, readRestarts } from "./supervise.ts";
-import { dropOwnReplication, dropStatements, liveReadinessFailure, madeReplication, namedPublication, projectReplication, recordRefusal, replicationReadiness, staleReplication } from "./replication-mode.ts";
+import { oneLine } from "../lib/one-line.ts";
+import { dropOwnReplication, dropStatements, liveReadinessFailure, madeReplication, projectReplication, publicationToRead, replicationReadiness, staleReplication } from "./replication-mode.ts";
 import { textEntry } from "../lib/log.ts";
 import { withDiskWayOut, writeFailureText } from "../lib/disk-full.ts";
 import { guardTerminal, RunLog, terminalLine } from "./run-output.ts";
@@ -309,8 +312,10 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
   const src = readSources();
   // what the config records and the file does not say (an older Mason's replication): refused before the port below is
   // recorded or the pin written, and long before anything on the database is dropped or made
-  const unsaid = "message" in src ? null : recordRefusal(cfg, src, process.env, shownPath(project.root, src.file), o.serve ? "mason serve" : "mason start");
-  if (unsaid !== null) return failed("start", unsaid, { json: false });
+  // (the publication it reads is decided by the one function a run up asks too when the file is read again: `added`)
+  const runCmd = o.serve ? "mason serve" : "mason start";
+  const toRead = "message" in src ? null : publicationToRead(cfg, src.name, src, process.env, shownPath(project.root, src.file), runCmd);
+  if (toRead !== null && "refused" in toRead) return failed("start", toRead.refused, { json: false });
   // a demo project's database listens on the port its URL names (the one place it is kept), which no listener of the
   // run's may take: read BEFORE the Postgres API's port is chosen and recorded, so the choice avoids it (a recorded or
   // named port that is the demo's is refused by choosePgPort, nothing recorded), and the command server is kept off it
@@ -399,8 +404,9 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
   // THE PUBLICATION: one the operator named (the file's publication:, else PG_PUBLICATION) is read as it is, never
   // altered (src/duck/publication.ts); else Mason makes its own, carrying the replicated tables alone. What the run
   // before made, as it recorded it, is what goes when no table is replicated (madeReplication)
-  const named = namedPublication(src, process.env);
-  const repl = projectReplication(cfg.name, src.name, named?.name ?? null);
+  // (`toRead` above; a `let`: a publication named while the run is up is read from then on, issue 1247 — `added` below)
+  if (toRead === null || "refused" in toRead) throw new Error("the sources file was read above, and its publication decided");
+  let repl = toRead.repl;
   const before = madeReplication(cfg, src.name);
   if (replicating) {
     begin("Checking logical replication");
@@ -476,6 +482,8 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
   // A COLUMN AN ENTRY NAMES THAT THE DATABASE DROPPED is passed over, never a refusal of the project (issue 977): said
   // here, in the log and among the run's warnings for as long as the file names it
   let fileNotes = goneNotes(src, facts.tables, project.root);
+  // the refusal a re-read of the file met over the publication the run reads (`added`), said once and among the warnings
+  let publicationRefused: string | null = null;
   for (const n of fileNotes) say(`  ! ${n}`);
   // what the run copies: the sources file as last read, and what is wrong with it now (an edit the run cannot take)
   let sources: RunSources = { file: src, tables: firstTables, problem: null };
@@ -658,6 +666,32 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
     runWarnings.push(...notes);
     fileNotes = notes;
     sources = { file: r.file, tables: r.tables, problem: r.problem, refused: untaken };
+    // A PUBLICATION NAMED WHILE THE RUN IS UP (issue 1247: from the web page or mason publication, which write it, and
+    // a hand edit once a re-read takes it): decided as a start decides it (`publicationToRead`), against the record as
+    // the run keeps it. A file the next start would refuse — the line taken out over a recorded publication,
+    // publication: null beside PG_PUBLICATION — switches nothing: the run reads what it read, and says the refusal once.
+    // Else the sync retires what the slot read before, as a start does (staleReplication), and catches each replicated
+    // table up by one poll
+    if (r.problem === null && !("message" in read) && cfg.demo !== true) {
+      const decided = publicationToRead(cfg, src.name, read, process.env, shownPath(project.root, read.file), runCmd);
+      const refusedText = "refused" in decided ? oneLine(`${decided.refused.message}. The run keeps reading publication ${repl.publication}, and the next ${runCmd} refuses this file.` +
+        (decided.refused.fix === undefined ? "" : ` ${decided.refused.fix.charAt(0).toUpperCase()}${decided.refused.fix.slice(1)}`)) : null;
+      if (refusedText !== publicationRefused) {
+        if (publicationRefused !== null) { const i = runWarnings.indexOf(publicationRefused); if (i >= 0) runWarnings.splice(i, 1); }
+        if (refusedText !== null) { logLine(`[sync] ${refusedText}`); runWarnings.push(refusedText); }
+        publicationRefused = refusedText;
+      }
+      if (!("refused" in decided)) {
+        const next = decided.repl;
+        if (next.publication !== repl.publication || next.owned !== repl.owned) {
+          const stale = sync.streams() ? staleReplication(repl, next) : null;
+          logLine(`[sync] the sources file names ${next.owned ? `no publication now, so Mason reads its own, ${oneLine(next.publication)}` : `publication ${oneLine(next.publication)} now`}` +
+            (stale !== null ? `. ${stale.why}` : ""));
+          repl = next;
+          sync.usePublication(next);
+        }
+      }
+    }
     sync.setViews(now.views ?? []);
     sync.setCollations(now.collations ?? []);
     // the tables an edit just wrote (mason add, now or while Mason was stopped: src/cli/confirmed.ts): their entry written
@@ -916,6 +950,14 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
       catch (e) { return refused(`the database's checks could not be read: ${(e as Error).message}`); }
       finally { c.pg.close(); }
     },
+    // the database's publications, read to name one (issue 1247): read-only, over one connection, bounded and closed as
+    // Live's checks are. The demo database has no change log: none
+    ...(cfg.demo === true ? {} : { publications: { project: cfg.name, read: async <T>(work: (pg: PgConnection) => Promise<T>): Promise<T> => {
+      const c = await connectSource(source);
+      if ("failure" in c) throw new Refusal(503, "Mason could not connect to the database to read its publications now: mason doctor says why");
+      try { return await boundedRead(c.pg, work, (m) => say(`  the database's publications: ${m}`)); }
+      finally { c.pg.close(); }
+    } } }),
     log: (m) => say(`  ${m}`),
     logs,
     // the web page's own errors (POST /api/ui/error): ui_error events, at most UI_ERRORS_PER_MINUTE a minute, and a count for /metrics

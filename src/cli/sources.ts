@@ -1378,6 +1378,46 @@ function withFileSyncLf(text: string, sync: TableSync): { text: string } | { pro
 }
 
 /**
+ * THE FILE WITH ITS TOP `publication:` SET TO A NAME (issue 1247: the web page's and `mason publication`'s), and every
+ * other byte as it was: the value replaced where it sits (a comment after it kept), or, with none written, a line of its
+ * own just above `tables:` (at the end of a file with no `tables:`). The name is written plain when YAML reads it back
+ * as that text (a lowercase identifier that is no YAML word), else quoted as JSON, which YAML reads. The caller holds the
+ * name to `publicationNameProblem` first, and reads the edit back (`editProblem`).
+ */
+export function withFilePublication(text: string, name: string): { text: string } | { problem: string } {
+  return inOwnLineEndings(text, (t) => withFilePublicationLf(t, name));
+}
+
+/** YAML 1.1's and 1.2's words for null and the booleans, which a plain value would read as one of those */
+const YAML_WORDS = new Set(["null", "true", "false", "yes", "no", "on", "off", "y", "n"]);
+
+function withFilePublicationLf(text: string, name: string): { text: string } | { problem: string } {
+  const doc = parseDocument(text, { uniqueKeys: true });
+  if (doc.errors.length) return { problem: `it is not YAML (${doc.errors[0]!.message.split("\n")[0]})` };
+  if (!isMap(doc.contents)) return { problem: "it is not a mapping" };
+  const top = (doc.contents as YAMLMap).items as Pair[];
+  const value = /^[a-z_][a-z0-9_]*$/.test(name) && !YAML_WORDS.has(name) ? name : JSON.stringify(name);
+  const own = top.find((p) => isScalar(p.key) && p.key.value === "publication");
+  const lineStart = (i: number): number => text.lastIndexOf("\n", i - 1) + 1;
+  if (own !== undefined) {
+    const v = own.value as (Ranged & { value?: unknown }) | null;
+    // (a `publication:` with no value is a mistake of the file, refused before any edit: sourceToEdit)
+    if (v === null || !isScalar(v) || !v.range || v.range[1] <= v.range[0]) return { problem: "its publication: is not one value" };
+    return { text: `${text.slice(0, v.range[0])}${value}${text.slice(v.range[1])}` };
+  }
+  const tables = top.find((p) => isScalar(p.key) && p.key.value === "tables");
+  if (tables === undefined) return { text: `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}publication: ${value}\n` };
+  // above `tables:` and the comment lines right over it, which are its own
+  let at = lineStart((tables.key as Ranged).range![0]);
+  while (at > 0) {
+    const before = lineStart(at - 1);
+    if (!text.slice(before, at).startsWith("#")) break;
+    at = before;
+  }
+  return { text: `${text.slice(0, at)}publication: ${value}\n${text.slice(at)}` };
+}
+
+/**
  * The file with ONE entry's own `sync:` set (`sync`), or taken out (null: it follows the file's again), and every other
  * byte as it was — the entry's columns, key and comments too (`mason add orders --sync "poll 30s"` on a table already
  * added): the value spliced at its node's range, a line of its own under the entry's last key at its keys' indent, or —
@@ -1438,16 +1478,19 @@ export const entryShape = (e: TableEntry): string => JSON.stringify([e.name, e.t
  * WHAT IS WRONG WITH AN EDIT, read back before it is written (the reviews of PR 1145: a cut that ran on took the next
  * entry, a splice left a stray bracket, an entry written again lost its comments), or null. `text` is the file as the edit
  * would leave it, and `expected` every entry it must then hold. It must read as a sources file, keep the file's own keys
- * as they were (kind, url, database, sync, publication) — but the top `sync:`, when the edit sets it (`top.sync`: the
- * sync for all tables, issue 1218) —, hold exactly the entries expected, and keep every comment the
+ * as they were (kind, url, database, sync, publication) — but the top `sync:` or `publication:`, when the edit sets it (`top.sync`: the
+ * sync for all tables, issue 1218; `top.publication`: its name, issue 1247) —, hold exactly the entries expected, and keep every comment the
  * file had but those of the lines it cuts on purpose (`dropped`).
  */
 export function editProblem(before: { text: string; parsed: SourceFile }, text: string, expected: readonly TableEntry[], dropped: readonly string[] = [],
-  top?: { sync: TableSync }): string | null {
+  top?: { sync?: TableSync; publication?: string }): string | null {
   const now = parseSourceText(text, before.parsed.name, before.parsed.file);
   if ("problems" in now) return `the edit would leave it unreadable (${now.problems[0]!})`;
   const own = (f: Pick<SourceFile, "kind" | "url" | "database" | "sync" | "publication">): string => JSON.stringify([f.kind, f.url, f.database, f.sync ? syncText(f.sync) : null, f.publication]);
-  if (own(now) !== own(top === undefined ? before.parsed : { ...before.parsed, sync: top.sync })) return "the edit would change its keys outside tables:";
+  // what the edit sets at the top (the sync for all tables, issue 1218; the publication's name, issue 1247), read back
+  // exactly: the name as the file will read it, a literal
+  const meant = { ...before.parsed, ...(top?.sync !== undefined ? { sync: top.sync } : {}), ...(top?.publication !== undefined ? { publication: { literal: top.publication } } : {}) };
+  if (own(now) !== own(meant)) return "the edit would change its keys outside tables:";
   const want = new Map(expected.map((e) => [e.table, entryShape(e)]));
   for (const e of now.tables) {
     const w = want.get(e.table);

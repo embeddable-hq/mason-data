@@ -152,7 +152,8 @@ project, as a Postgres replica does.
 
 - **The publication.** Name one with `publication:` at the top of the sources file (`${PG_PUBLICATION}` works there).
   Mason checks it, but never creates, changes or drops it. Otherwise Mason needs the right to create its own. A read
-  replica needs Postgres 16+ and a publication you name.
+  replica needs Postgres 16+ and a publication you name. `mason publication` lists your database's publications and
+  writes the line for you, and so does the web page's **Name a publication…**. A running Mason reads it at once.
 - **Two kinds of table can't be replicated.** These are a table with no primary key (a `key:` entry), and one with
   `REPLICA IDENTITY NOTHING`. Give them `sync: poll <interval>` instead. `mason add` writes this for you.
 - **Cap the slot's WAL.** A slot keeps WAL until Mason reads it, even while Mason is stopped. Set

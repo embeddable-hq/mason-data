@@ -19,6 +19,7 @@ import { DOCTOR, NODE_MIN, doctor } from "./doctor.ts";
 import { DESTROY, destroy } from "./machine.ts";
 import { INIT, init } from "./init.ts";
 import { SYNC, sync } from "./sync.ts";
+import { PUBLICATION, publication } from "./publication.ts";
 import { USAGE, usage } from "./usage.ts";
 import { CANCEL, cancel } from "./cancel.ts";
 import { UPGRADE, upgrade } from "./upgrade.ts";
@@ -216,7 +217,7 @@ async function runHelp(argv: string[]): Promise<number> {
 export const STEPS: ReadonlyArray<[step: string, commands: readonly Command[]]> = [
   ["Learn", [{ ...HELP, run: runHelp }]],
   ["Set up", [{ ...DOCTOR, run: (argv) => doctor(argv) }, { ...INIT, run: (argv) => init(argv) }, { ...DEV, run: runDev }]],
-  ["Add your tables", [{ ...TABLES, run: tables }, { ...ADD, run: add }, { ...REMOVE, run: remove }, { ...WAIT, run: wait }]],
+  ["Add your tables", [{ ...TABLES, run: tables }, { ...ADD, run: add }, { ...REMOVE, run: remove }, { ...WAIT, run: wait }, { ...PUBLICATION, run: publication }]],
   ["Connect", [{ ...USER, run: user }, { ...MCP, run: mcp }, { ...SHARE, run: share }]],
   ["Run", [{ ...STATUS, run: status }, { ...UI, run: ui }, { ...SYNC, run: sync }, { ...LOGS, run: logs }, { ...CANCEL, run: cancel }, { ...USAGE, run: (argv) => usage(argv) }, { ...UPGRADE, run: upgrade }, { ...STOP, run: stop }, { ...DESTROY, run: (argv) => destroy(argv) }]],
   ["Go to production", [{ ...SERVE, run: serve }, { ...LOGIN, run: login }, { ...LOGOUT, run: logout }, { ...REPLICA, run: replica }, { ...TOKEN, run: token }, { ...DEPLOY, run: deploy }]],

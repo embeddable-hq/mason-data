@@ -272,8 +272,9 @@ const TABLES_REFUSAL = {
   why: "Mason was started with MASON_UI_READ_ONLY=1 and MASON_UI_READ_ONLY_ALLOW=tables, so the page refuses every change but adding, removing and syncing tables",
   fix: "make the change with the mason command where Mason runs, or ask whoever runs it", next: [],
 };
-/** The Tables page's changes: Add, Columns… and Name its key… (pick), Remove, Sync now — and nothing else. */
-const TABLE_ROUTES = new Set(["POST /api/pick", "POST /api/remove", "POST /api/sync", "POST /api/sync-all"]);
+/** The Tables page's changes: Add, Columns… and Name its key… (pick), Remove, Sync now, Sync for all tables, Name a
+ *  publication… (issue 1247) — and nothing else. */
+const TABLE_ROUTES = new Set(["POST /api/pick", "POST /api/remove", "POST /api/sync", "POST /api/sync-all", "POST /api/publication"]);
 
 test("read-only with MASON_UI_READ_ONLY_ALLOW=tables: of every method to every path of the server, exactly the Tables page's changes are served; every other is refused 403 saying what is still allowed, and changes nothing", async () => {
   const { ctx, changes, root } = await listening({ pageReadOnly: true, pageReadOnlyAllow: ["tables"] });
@@ -292,7 +293,7 @@ test("read-only with MASON_UI_READ_ONLY_ALLOW=tables: of every method to every p
       }
     }
   }
-  assert.equal(served, 4, "the four routes are among the server's");
+  assert.equal(served, 5, "the five routes are among the server's");
   // the users (a change of the addresses one connects from too), a cancel, a share: refused whatever the body, as before
   for (const [method, p, b] of [["POST", "/api/users", { name: "grafana" }], ["DELETE", "/api/users/metabase", {}], ["POST", "/api/users/metabase/disable", {}],
     ["POST", "/api/users/metabase/enable", {}], ["POST", "/api/users/metabase/from", { from: null }], ["POST", "/api/users/metabase/from", { from: ["192.0.2.0/24"] }], ["POST", "/api/cancel", { session: 4, statement: 9 }], ["POST", "/api/share", {}], ["POST", "/api/ui/tunnel", { port: 50_000 }]] as const) {

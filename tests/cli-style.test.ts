@@ -38,11 +38,11 @@ test("mason --help on a terminal: the steps bold, the commands cyan, a summary w
   const s = styleFor({ isTTY: true, columns: 90 }, {});
   const text = topUsage(s);
   assert.match(text, /\n {2}\x1b\[1mSet up\x1b\[22m\n/);
-  assert.match(text, /\n {4}\x1b\[36mmason init {3}\x1b\[39m {3}\x1b\[2mmake this folder a Mason project/);
+  assert.match(text, /\n {4}\x1b\[36mmason init {7}\x1b\[39m {3}\x1b\[2mmake this folder a Mason project/);
   const plain = text.replace(/\x1b\[[0-9;]*m/g, "");
   for (const line of plain.split("\n")) assert.ok(line.length <= 90, `wider than the terminal: ${line}`);
   // a summary's next line starts under the summaries, never under the command names
-  assert.match(plain, /\n {4}mason init {6}make this folder a Mason project on your Postgres: mason init \(its\n {20}URL from \.env\)/);
+  assert.match(plain, /\n {4}mason init {10}make this folder a Mason project on your Postgres: mason init\n {24}\(its URL from \.env\)/);
   assert.equal(topUsage(PLAIN), topUsage(PLAIN).replace(/\x1b/g, ""), "plain has no codes");
 });
 

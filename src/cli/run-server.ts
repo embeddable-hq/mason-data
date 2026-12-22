@@ -37,7 +37,9 @@ import { PAGE_READ_ONLY_WHY, pageAllows, pageReadOnlyRefusal, pageWrite, type Pa
 import { maskedUrl, type Source, type SourceFacts, type SourceTable } from "./preflight.ts";
 import { CATALOG_READ_HEADER, type ActRead } from "./source-catalog.ts";
 import { liveColumns, liveForAll, liveOf, POLL_PRESETS, syncChoice, type LiveAsk, type LiveCheck, type LiveVerdict, type SyncChoice } from "./sync-choice.ts";
-import { liveReadinessFailure } from "./replication-mode.ts";
+import { liveReadinessFailure, namedPublication } from "./replication-mode.ts";
+import { checkPublication, namingRefusal, ownPublication, publicationNameProblem, publishedTables, readOffer, switchPrice, type PublicationOffer } from "./publication-name.ts";
+import type { PgConnection } from "../cdc/pg-wire.ts";
 import { unreplicable } from "./source-check.ts";
 import { errorJson, nextJson, type Failure, type NextStep } from "./command.ts";
 import { phaseCounts, readiness, syncProgressOf, syncTotals, tableSync, type SyncFacts, type SyncTotals } from "./readiness.ts";
@@ -51,8 +53,8 @@ import type { RunState, SourcesReadOnlyKind } from "./commands.ts";
 import { clientLink, postgresFacts } from "./pg-url.ts";
 import type { GeneratedStatus } from "../duck/generated.ts";
 import { catalogTable, copiedColumns, effectiveSync, entryName, everyColumnLeavesOut, parseSourceText, shownPath, type CatalogColumn, type ProjectSource, type SourceFile } from "./sources.ts";
-import { projectWriteState } from "./project.ts";
-import { addEntry, planSyncForAll, plannedEntry, Refusal, removeEntries, setSyncForAll, sourceToEdit, type EditCatalog, type EditTarget, type PickResult, type PollMeasure, type RemoveResult } from "./source-edit.ts";
+import { projectWriteRefusal, projectWriteState } from "./project.ts";
+import { addEntry, planSyncForAll, plannedEntry, Refusal, removeEntries, setPublication, setSyncForAll, sourceToEdit, type EditCatalog, type EditTarget, type PickResult, type PollMeasure, type RemoveResult } from "./source-edit.ts";
 import { shortageOf, shortageWarning, syncedEstimate, type DiskRoom, type DiskShortage } from "../duck/disk-fit.ts";
 import { notAddedRefusal, PollRefused, type AddedTable, type CopyState, type DiskStatus, type PolledTable, type StreamedAnswer, type StreamStatus } from "../duck/sync.ts";
 import type { StoredFacts } from "../duck/reread.ts";
@@ -180,6 +182,10 @@ export interface RunContext {
    *  database — what the web page's Sync choice and its Sync for all tables show, and `/api/pick` and `/api/sync-all`
    *  read again at save. Absent: none can be read, so Live is refused (fail closed) */
   liveChecks?: (asked: readonly LiveAsk[]) => Promise<LiveVerdict>;
+  /** THE DATABASE'S PUBLICATIONS, read to name one (issue 1247, src/cli/publication-name.ts): `read` runs `work` over one
+   *  read-only connection, bounded as the Live checks are, closed after, one read at a time with them; `project`, the
+   *  project's name, which Mason's own publication is named from. Absent: none can be read (the demo's: no change log) */
+  publications?: { project: string; read: <T>(work: (pg: PgConnection) => Promise<T>) => Promise<T> };
   /** the sources file read as the run reads it, its URL resolved (src/cli/sources.ts readSource) */
   readSource: () => ProjectSource | Failure;
   /** the database's URL the run copies from, as the sources file resolved it at the start */
@@ -537,7 +543,69 @@ const NO_LIVE_CHECKS: LiveCheck = { name: "database", state: "refused", detail: 
 export async function tableSyncChoice(ctx: RunContext, table: string, live: Live): Promise<SyncChoice> {
   const t = catalogTableOf(ctx, table);
   const file = ctx.sources().file;
-  return syncChoice(t, file, ctx.duck.measured?.(t.source) ?? null, liveOf(await live([{ table: t, columns: liveColumns(t, file) }]), t.source));
+  const c = syncChoice(t, file, ctx.duck.measured?.(t.source) ?? null, liveOf(await live([{ table: t, columns: liveColumns(t, file) }]), t.source));
+  // where a publication is what refuses Live: the offer to name one, or why not here (issue 1247)
+  const name = file === null ? null : nameOffer(c.live.checks, file, ctx.root);
+  return name === null ? c : { ...c, live: { ...c.live, name } };
+}
+
+/**
+ * WHETHER THE PAGE OFFERS TO NAME A PUBLICATION (issue 1247), beside Live's checks: only where a publication is what
+ * refuses Live (Mason cannot make its own on a standby, or for a table its user does not own; a named one that lacks a
+ * table or does not exist), else null. Allowed where the sources file may be written and names no publication or a
+ * literal one; else why not, and what to change (a variable, a project deployed read-only).
+ */
+function nameOffer(checks: readonly LiveCheck[], file: Pick<SourceFile, "publication">, root: string): PublicationOffer["naming"] | null {
+  if (!checks.some((c) => c.state === "refused" && c.name === "publication")) return null;
+  return namingAllowed(file, root);
+}
+
+/** Whether the name may be written here: the project's files writable (`projectWriteRefusal`) and the publication not
+ *  read from a variable (`namingRefusal`). */
+function namingAllowed(file: Pick<SourceFile, "publication">, root: string): PublicationOffer["naming"] {
+  const readOnly = projectWriteRefusal(root, process.env);
+  if (readOnly !== null) return { allowed: false, message: readOnly.message, fix: readOnly.fix ?? "change the sources file where the project is committed, then deploy" };
+  const r = namingRefusal(file, process.env);
+  return r === null ? { allowed: true } : { allowed: false, ...r };
+}
+
+/** One read of the database for the publications, in the run's one turn with Live's checks. */
+type OnSource = <T>(work: (pg: PgConnection) => Promise<T>) => Promise<T>;
+const NO_PUBLICATIONS = new Refusal(409, "this run cannot read the database's publications (the demo database has no change log)");
+
+/** `/api/publication` (issue 1247): see its route. */
+async function publicationRoute(ctx: RunContext, method: string, url: URL, req: http.IncomingMessage, res: http.ServerResponse, onSource: OnSource): Promise<void> {
+  const read = ctx.readSource();
+  if ("message" in read) throw new Refusal(409, `${read.message}${read.why ? `\n${read.why}` : ""} — fix it first`);
+  const project = ctx.publications?.project;
+  if (project === undefined) throw NO_PUBLICATIONS;
+  const own = ownPublication(project, read.name);
+  const catalog = ctx.facts().tables;
+  const tables = publishedTables(read, catalog);
+  const now = namedPublication(read, process.env);
+  if (method === "GET" && !url.searchParams.has("name")) {
+    const offer = await onSource((pg) => readOffer(pg, { file: read, project, catalog, now, env: process.env }));
+    sendJson(res, 200, { ...offer, naming: namingAllowed(read, ctx.root) });
+    return;
+  }
+  const asked = method === "GET" ? url.searchParams.get("name") : (JSON.parse(await readBody(req, 4 * 1024)) as { name?: unknown } | null)?.name;
+  if (typeof asked !== "string") throw new Refusal(400, "send { name }: the publication's name");
+  const problem = publicationNameProblem(asked, own);
+  if (problem !== null) throw new Refusal(400, problem, { message: problem, code: "usage", fix: "name a publication the tables' owner made, or one they are about to make" });
+  // what reading it costs a run that streams already: the slot made again, each replicated table read once whole
+  const price = switchPrice(ctx.replication(), asked, project, read, catalog);
+  if (method === "GET") {
+    const check = await onSource((pg) => checkPublication(pg, asked, tables));
+    sendJson(res, 200, { name: asked, check, switch: price, naming: namingAllowed(read, ctx.root), file: read.file });
+    return;
+  }
+  // the name written through the one writer (it refuses a variable's publication, a project deployed read-only)
+  const saved = setPublication(sourceOnDisk(ctx), asked, own, process.env);
+  if (!saved.already) ctx.log(`named publication ${saved.publication} in ${shownPath(ctx.root, saved.file)}`);
+  // the run reads the file again, and the publication named from then on (src/cli/dev.ts `added`)
+  ctx.sourcesChanged([]);
+  const check = await onSource((pg) => checkPublication(pg, asked, tables));
+  sendJson(res, 200, { saved, check, switch: saved.already ? null : price });
 }
 
 /** Every table the sources file names that the catalog has, with the columns its entry syncs: what Live for all tables
@@ -999,7 +1067,10 @@ export function createRunServer(ctx: RunContext): http.Server {
   const tunnels: PageTunnel[] = [];
   // the database's checks for logical replication: one at a time for the whole run, never on a timer (the page reads
   // them when a table's Sync choice or the Sync for all tables opens, and /api/pick and /api/sync-all again at save)
-  const live: Live = oneAtATime((asked: readonly LiveAsk[]) => ctx.liveChecks !== undefined ? ctx.liveChecks(asked) : Promise.resolve({ database: [NO_LIVE_CHECKS], tables: new Map() }));
+  // (and the publications read to name one, issue 1247: the same turn, so the page never holds two reads of the database)
+  const turn = oneAtATime((f: () => Promise<unknown>) => f());
+  const live: Live = (asked) => turn(() => ctx.liveChecks !== undefined ? ctx.liveChecks(asked) : Promise.resolve({ database: [NO_LIVE_CHECKS], tables: new Map() })) as Promise<LiveVerdict>;
+  const onSource: OnSource = (work) => turn(() => ctx.publications === undefined ? Promise.reject(NO_PUBLICATIONS) : ctx.publications.read(work)) as Promise<never>;
   // read once, here: nothing a request names is ever read from disk
   const page = ctx.page ? pageFiles() : new Map<string, PageFile>();
   // the page's icon (MASON_UI_ICON, src/cli/ui-icon.ts), written into its HTML once, here: unset, the same bytes
@@ -1167,9 +1238,12 @@ export function createRunServer(ctx: RunContext): http.Server {
           if (method === "GET" && !url.searchParams.has("sync")) {
             const at = sourceOnDisk(ctx);
             const top = effectiveSync(at.parsed, undefined);
-            const database = (await live(liveAsks(ctx, at.parsed))).database;
+            const verdict = await live(liveAsks(ctx, at.parsed));
+            const database = verdict.database;
+            // where a publication is what refuses Live, for any table: the offer to name one, or why not here (issue 1247)
+            const name = nameOffer([...database, ...[...verdict.tables.values()].flat()], at.parsed, ctx.root);
             sendJson(res, 200, { now: { value: syncText(top.sync), from: top.from === "file" ? "file" : "default" }, own: at.parsed.tables.filter((e) => e.sync !== null).map((e) => e.table),
-              polls: POLL_PRESETS.map((p) => `poll ${p}`), live: { allowed: database.every((c) => c.state !== "refused"), checks: database }, file: at.file });
+              polls: POLL_PRESETS.map((p) => `poll ${p}`), live: { allowed: database.every((c) => c.state !== "refused"), checks: database, ...(name !== null ? { name } : {}) }, file: at.file });
             return;
           }
           const asked = method === "GET" ? { sync: url.searchParams.get("sync") ?? undefined, switchOwn: url.searchParams.get("switchOwn") === "1", big: url.searchParams.getAll("big") }
@@ -1194,6 +1268,12 @@ export function createRunServer(ctx: RunContext): http.Server {
           // only syncs changed: no table's columns are the person's choice now (as a sync alone asked of one table)
           ctx.sourcesChanged([]);
           sendJson(res, 200, { ...r, state: await state(ctx, false, false) });
+        } else if ((method === "GET" || method === "POST") && url.pathname === "/api/publication") {
+          // NAMING THE PUBLICATION (issue 1247; src/cli/publication-name.ts, the page's and mason publication's one
+          // implementation): GET with no name, the database's publications and the CREATE statement for one; GET with a
+          // name, that one checked against the added tables and what reading it costs; POST, the name written through the
+          // one writer of the sources file, the run told, and the name checked again
+          await publicationRoute(ctx, method, url, req, res, onSource);
         } else if (method === "POST" && url.pathname === "/api/ui/error") {
           // the web page's own error: where it happened, never its words (src/cli/ui-errors.ts); every field checked
           if (ctx.uiErrors === undefined) { sendFailure(res, 404, { message: "this run records no errors of the web page", code: "not_found" }); return; }
