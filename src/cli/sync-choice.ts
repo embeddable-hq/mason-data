@@ -58,8 +58,9 @@ export interface SyncChoice {
   polls: Array<{ sync: string; seconds: number; cost: PollLoad | null }>;
   /** the table is over BIG_TABLE_ROWS: a poll scans it whole, and the page asks before saving one */
   bigRows: boolean;
-  /** Live: whether it may be chosen (no check refused), and every check */
-  live: { allowed: boolean; checks: LiveCheck[] };
+  /** Live: whether it may be chosen (no check refused), and every check. `name`: where a publication is what refuses it
+   *  (issue 1247), whether the page may name one, or why not and what to change (src/cli/run-server.ts `nameOffer`) */
+  live: { allowed: boolean; checks: LiveCheck[]; name?: { allowed: true } | { allowed: false; message: string; fix: string } };
 }
 
 const asLive = (c: ProductionCheck): LiveCheck => ({ name: c.name, state: checkState(c), detail: c.detail, ...(c.sql !== undefined ? { sql: c.sql } : {}) });

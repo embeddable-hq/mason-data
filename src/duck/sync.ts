@@ -1342,7 +1342,12 @@ export class Sync {
    *  Mason's own, made and kept equal to the replicated tables; else the operator named it, and it is only read —
    *  src/duck/publication.ts), null in a run that cannot stream (the demo's); the stream while it runs, the last commit
    *  DuckDB applied */
-  private readonly replication: SyncReplication | null;
+  private replication: SyncReplication | null;
+  /** A PUBLICATION NAMED WHILE THE RUN IS UP (issue 1247: the web page's and `mason publication`'s), not read yet: the
+   *  next pass retires what the slot read before and reads this one (`switchPublication`); undefined when none waits */
+  private switchTo: SyncReplication | undefined = undefined;
+  /** what the switch waiting said it waits for, said once (`switchPublication`) */
+  private switchWaitSaid: string | null = null;
   /** told when the slot is made (true) and when it is dropped, verified gone (false): the run records it, so `mason
    *  destroy` drops what was made by its own name (src/cli/dev.ts) */
   private readonly onReplication: ((made: boolean) => void) | undefined;
@@ -1956,7 +1961,8 @@ export class Sync {
       const waiting = w.due ? this.compactBlocker(t, shape, w) : null;
       if (waiting !== null && waiting !== this.compactionOf(t.source).waiting) this.log(`${t.source}: its compaction waits: ${waiting}`);
       this.compactions.set(t.source, { ...this.compactionOf(t.source), deadShare: w.deadShare, wasteShare: w.bytes > 0 ? w.wasteBytes / w.bytes : 0, checkedAt: new Date().toISOString(), waiting });
-      if (w.due && waiting === null && this.compactable(t)) { this.enqueue(t.source, { kind: "compact" }); continue; }
+      // (never while a switch of the publication waits: the switch waits for every rebuild of a replicated table)
+      if (w.due && waiting === null && this.compactable(t) && this.switchTo === undefined) { this.enqueue(t.source, { kind: "compact" }); continue; }
       // ITS LOOKUP BY KEY (not beside a compaction: its swap queues the build, `lookupAfterSwap`): a side table whose tail
       // passed its share built again, sorted; a table without one measured again once `LOOKUP_REMEASURE_MS` has passed
       // (its key's spread drifts under an update load)
@@ -2503,7 +2509,7 @@ export class Sync {
    * take more than a fifth of the source's time. `recopy` copies every table again every interval, stretched the same.
    */
   private nextPassDelay(): number | null {
-    if (this.passFailed || this.waiting()) return this.intervalMs;
+    if (this.passFailed || this.waiting() || this.switchTo !== undefined) return this.intervalMs;
     if (this.mode === "recopy") return nextPollDelayMs(this.intervalMs, this.lastPassMs);
     // a table copying, queued, or owed its catch-up is not polled by a pass (its catch-up polls it, then `rearm`): counted
     // as due it would run a pass every few ms that polls nothing and attaches the source each time
@@ -3906,13 +3912,63 @@ export class Sync {
   }
 
   /**
+   * THE PUBLICATION THE SOURCES FILE NAMES NOW, while the run is up (issue 1247: named from the web page or by `mason
+   * publication`, or the file edited by hand): read from the next pass on, with no restart. A run that cannot stream (the
+   * demo's) has none to switch. The same one is nothing to do.
+   */
+  usePublication(next: SyncReplication): void {
+    if (this.replication === null || this.stopped) return;
+    const same = (r: SyncReplication): boolean => r.slot === next.slot && r.publication === next.publication && r.owned === next.owned;
+    if (same(this.switchTo ?? this.replication)) return;
+    this.switchTo = same(this.replication) ? undefined : next;
+    this.switchWaitSaid = null;
+    this.kick();
+  }
+
+  /**
+   * A SWITCH OF THE PUBLICATION, at the start of a pass (`usePublication`): as a start does it (src/cli/replication-mode.ts
+   * `staleReplication`, issue 893), the slot made under the publication read before is dropped, verified gone, with
+   * Mason's own publication when that was the one read. A slot resumed under another publication decodes a transaction
+   * open across its creation without it. The pass then makes the slot anew under the new one, and catches each replicated
+   * table up by one poll (`prepareReplication`). With no slot made, the new one is simply read from now on.
+   *
+   * IT WAITS while a replicated table is being synced whole, caught up or compacted, or is queued for it: each of those
+   * holds the stream's changes, which a dropped slot would lose. A pass runs again every interval while it waits
+   * (`nextPassDelay`), and what it waits for is said once. Its failure is the pass's, and it is tried again at the next.
+   */
+  private async switchPublication(): Promise<unknown> {
+    const next = this.switchTo;
+    if (next === undefined || this.replication === null) return null;
+    const was = this.replication;
+    if (this.slotKnown || this.stream !== null) {
+      const busy = (s: string, k: RebuildKind): boolean => k !== "lookup" && k !== "generated" && this.tables.get(s) !== undefined && this.replicated(this.tables.get(s)!);
+      const waitsFor = [...(this.rebuildingNow !== null && busy(this.rebuildingNow.source, this.rebuildingNow.kind) ? [this.rebuildingNow.source] : []),
+        ...[...this.queued].filter(([s, r]) => busy(s, r.kind)).map(([s]) => s)];
+      if (waitsFor.length) {
+        const said = `publication ${next.publication} is read once the sync of ${[...new Set(waitsFor)].join(", ")} ends: switching drops the slot, which holds their changes until then`;
+        if (said !== this.switchWaitSaid) { this.log(said); this.switchWaitSaid = said; }
+        return null;
+      }
+      try { await this.retireReplication(`publication ${next.publication} is read now, in place of ${was.publication}, so the slot made under it goes`); }
+      catch (e) { return new Error(`publication ${next.publication} is named now, but replication slot ${was.slot} could not be dropped to read it (tried again at the next pass): ${this.errorText(e)}`); }
+    }
+    this.replication = next;
+    this.switchTo = undefined;
+    this.switchWaitSaid = null;
+    // a named publication's gaps are found again under the new one (`verifyPublication`)
+    this.unpublished.clear();
+    this.log(`reading publication ${next.publication}${next.owned ? ", Mason's own" : ", read as it is, never altered"}, from now on`);
+    return null;
+  }
+
+  /**
    * NO TABLE'S SYNC IS REPLICATION ANY MORE (at the start that finds none, or live when the last one leaves): the stream
    * stopped, the slot dropped — it holds the database's WAL while it exists, read or not — and Mason's own publication
    * with it (a named one is its owner's: left as it is), each VERIFIED gone; then this copy's record of the slot goes,
    * so a table replicated again later is caught up by one poll under the slot made anew. Idempotent: what is already
    * gone is not an error. A failure is the pass's, said, and tried again at the next.
    */
-  private async retireReplication(): Promise<void> {
+  private async retireReplication(why: string | null = null): Promise<void> {
     const r = this.replication!;
     const s = this.stream;
     if (s !== null) { await s.stop(); if (this.stream === s) this.stream = null; }
@@ -3942,8 +3998,10 @@ export class Sync {
       this.streamCurrentAt = null;
       this.refreshStreamed();
     });
-    this.log(`no table's sync is replication now: ${dropped.length ? `dropped ${dropped.join(" and ")} from ${this.source.database}, verified gone` : `replication slot ${r.slot} was already gone`}` +
-      ` (the slot held the database's WAL)${r.owned ? "" : `; publication ${r.publication} is its owner's, left as it is`} — a table set to sync: replication makes the slot again`);
+    const gone = dropped.length ? `dropped ${dropped.join(" and ")} from ${this.source.database}, verified gone` : `replication slot ${r.slot} was already gone`;
+    const left = r.owned ? "" : `; publication ${r.publication} is its owner's, left as it is`;
+    this.log(why !== null ? `${why}: ${gone}${left}` : `no table's sync is replication now: ${gone}` +
+      ` (the slot held the database's WAL)${left} — a table set to sync: replication makes the slot again`);
     this.onReplication?.(false);
   }
 
@@ -5133,7 +5191,10 @@ export class Sync {
     let replicationFailed: unknown = null;
     let replicationReady = false;
     for (const source of [...this.unpublished.keys()]) { const t = this.tables.get(source); if (t === undefined || !this.replicated(t)) this.unpublished.delete(source); }
-    if (this.streams()) {
+    // A PUBLICATION NAMED WHILE THE RUN IS UP (issue 1247): what the slot read before is retired first
+    const switched = await this.switchPublication();
+    if (switched !== null) replicationFailed = switched;
+    if (this.streams() && this.switchTo === undefined) {
       try { await this.prepareReplication(); replicationReady = true; }
       catch (e) {
         // the way out on the table's own line: a failure that names none (a slot the database will not make, a role that
@@ -5153,7 +5214,7 @@ export class Sync {
       this.recovered("prepare", "the publication and the slot are ready again");
       // the stream starts once the slot is known, and runs from then on whatever the passes and rebuilds do
       if (replicationReady) this.startStream();
-    } else if (this.replication !== null && (this.slotKnown || this.stream !== null)) {
+    } else if (this.replication !== null && this.switchTo === undefined && (this.slotKnown || this.stream !== null)) {
       try { await this.retireReplication(); }
       catch (e) { replicationFailed = new Error(`no table's sync is replication now, but replication slot ${this.replication.slot} could not be dropped (it holds the database's WAL; tried again at the next pass): ${this.errorText(e)}`); }
     }

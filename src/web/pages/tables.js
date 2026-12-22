@@ -563,6 +563,7 @@ export function renderSyncChoice(t, c, ask = null, open = false, picked = null, 
   const refused = c.live.checks.filter((x) => x.state === "refused"), warned = c.live.checks.filter((x) => x.state === "warn"), passed = c.live.checks.filter((x) => x.state === "ok");
   const live = radio("replication", "Live (replication)", "Changes stream from your database's change log. No scans.", { disabled: !c.live.allowed });
   const checks = (refused.length ? `<p class="live-no">Live cannot be chosen: ${esc(refused.map((x) => x.name).join(", "))}.</p><ul class="checks">${refused.map(checkLine).join("")}</ul>` : "") +
+    nameOfferLine(c.live.name, t.table, saving) +
     (warned.length ? `<ul class="checks">${warned.map(checkLine).join("")}</ul>` : "") +
     (passed.length ? details(`synccheck:${t.table}`, `The checks that pass (${passed.length})`, `<ul class="checks">${passed.map(checkLine).join("")}</ul>`, open) : "");
   return `<form class="pick syncpick" data-sync-form="${esc(t.table)}" autocomplete="off">` +
@@ -686,7 +687,8 @@ export function renderSyncAll(c, plan, ui = {}) {
   // LIVE (issue 1219): greyed out while one of the database's own checks refuses it, unless it is the sync now
   const refused = (c.live?.checks ?? []).filter((x) => x.state === "refused");
   const live = c.live ? radio("replication", "Live (replication)", "Changes stream from your database's change log. No scans.", !c.live.allowed && now !== "replication") : "";
-  const liveNo = c.live && !c.live.allowed ? `<p class="live-no">Live cannot be chosen: ${esc(refused.map((x) => x.name).join(", "))}.</p><ul class="checks">${refused.map(checkLine).join("")}</ul>` : "";
+  const liveNo = (c.live && !c.live.allowed ? `<p class="live-no">Live cannot be chosen: ${esc(refused.map((x) => x.name).join(", "))}.</p><ul class="checks">${refused.map(checkLine).join("")}</ul>` : "") +
+    nameOfferLine(c.live?.name, "", false);
   return `<form class="pick syncpick sync-all-choose" data-sync-all-form="" autocomplete="off">` +
     `<fieldset><legend>How Mason keeps every table up to date after its first sync</legend>` +
     `<p class="note">Tables follow this sync unless they have their own.</p>` +
@@ -706,6 +708,107 @@ export function renderSyncAllSaved(b) {
     ...(noLive ? [`${tablesCount(noLive)} that can't use Live kept ${noLive === 1 ? "its" : "their"} sync, on ${noLive === 1 ? "its" : "their"} own.`] : [])];
   return `<div class="done"><p class="headline">${esc(head)}</p>${notes.map((x) => `<p class="note">${esc(x)}</p>`).join("")}` +
     `${button("Dismiss", { dismissSyncAll: "", popClose: "" }, "small")}</div>`;
+}
+
+// ------------------------------------------------------------------ naming the publication (issue 1247)
+
+/** Where the publication is read and named (src/cli/run-server.ts `/api/publication`): with no name, the database's
+ *  publications and the SQL that makes one; with a name, that one checked against the added tables. */
+export const publicationPath = (name = null) => name === null ? "api/publication" : `api/publication?name=${encodeURIComponent(name)}`;
+/** The popover's anchor: the table's Sync control it was opened from, or the sync for all tables' (`from` ""). */
+const pubAnchor = (from) => from === "" ? { anchor: SYNC_ALL_ID, orAnchor: "" } : { anchor: syncId(from), orAnchor: syncNoteId(from) };
+
+/**
+ * THE OFFER TO NAME A PUBLICATION, under Live's checks (`live.name`, src/cli/run-server.ts `nameOffer`): where a
+ * publication is what keeps Live from being chosen. Allowed, a button that opens the dialog (`from`: the table, or ""
+ * for all tables); not allowed here, why and what to change, in the server's words. Nothing when the server says none.
+ */
+export function nameOfferLine(name, from, saving = false) {
+  if (!name) return "";
+  if (!name.allowed) return `<p class="note name-pub">${esc(`You can't name a publication here: ${name.message}. ${name.fix}.`)}</p>`;
+  return `<p class="note name-pub">${esc("Live needs a publication that carries the tables. If the tables' owner made one, you can name it here.")} ` +
+    `${button("Name a publication…", { namePublication: from }, "small", { disabled: saving })}</p>`;
+}
+
+/** What a publication publishes, in words: "insert, update and delete". */
+const publishWords = (p) => p.length === 0 ? "nothing" : p.length === 1 ? p[0] : `${p.slice(0, -1).join(", ")} and ${p[p.length - 1]}`;
+
+/** One table and the SQL its owner runs, as a list item. */
+const sqlItem = (head, problem, sql) => `<li class="check">${status("bad", "fails")} <strong>${esc(head)}</strong> ${esc(problem)}` +
+  `${sql ? `<pre class="sql"><code>${esc(sql)}</code></pre>` : ""}</li>`;
+
+/** A publication checked against the added tables (`check`: `GET api/publication?name=…`'s), in the page's words. */
+export function publicationCheckHtml(check) {
+  if (check.refused !== null) {
+    const lead = check.exists ? `${check.name} can't be used as it is: ${check.refused.problem}.` : `${check.name} doesn't exist on your database yet.`;
+    const how = check.refused.sql ? (check.exists ? "Run this as the tables' owner, on the primary:" : "To make it, run this as the tables' owner, on the primary:") : "";
+    return `<p class="note">${esc(lead)}</p>${how ? `<p class="note">${esc(how)}</p><pre class="sql"><code>${esc(check.refused.sql)}</code></pre>` : ""}`;
+  }
+  const all = check.carries.length + check.lacks.length;
+  const lead = check.lacks.length === 0 ? `${check.name} carries all ${tablesCount(all)} added.`
+    : `${check.name} carries ${n(check.carries.length)} of the ${tablesCount(all)} added. Live can't read ${check.lacks.length === 1 ? "this one" : "these"} until its owner adds ${check.lacks.length === 1 ? "it" : "them"}:`;
+  return `<p class="note">${esc(lead)}</p>` + (check.lacks.length ? `<ul class="checks">${check.lacks.map((x) => sqlItem(entryName(x.table), x.problem, x.sql)).join("")}</ul>` : "");
+}
+
+/** What naming it costs where tables stream already (`switch`): the slot made again, each table read once whole. */
+function switchHtml(sw) {
+  if (!sw) return "";
+  return `<p class="note">${esc("Some tables are Live already, through another publication. Saving makes the replication slot again, and Mason reads each of these tables once, whole, on your database:")}</p>` +
+    `<ul class="sync-all-changes">${sw.tables.map((x) => {
+      const size = [x.rows !== null ? `about ${n(x.rows)} rows` : "", x.bytes !== null ? bytesText(x.bytes) : ""].filter(Boolean).join(", ");
+      return `<li><code class="name">${nameBreaks(x.table)}</code>${size ? ` <span class="dim">${esc(`${size[0].toUpperCase()}${size.slice(1)}.`)}</span>` : ""}</li>`;
+    }).join("")}</ul>`;
+}
+
+/**
+ * THE DIALOG THAT NAMES A PUBLICATION (issue 1247; a popover where the Sync choice was), in two steps:
+ * - CHOOSE (`o`: `GET api/publication`'s answer): the database's publications, each with whether it is for all tables or
+ *   how many of the added tables it carries, and what it publishes; or another name, typed, for one about to be made;
+ *   and the SQL that makes one for the added tables, which the tables' owner runs on the primary;
+ * - REVIEW (`review`: `GET api/publication?name=…`'s answer): that name checked against the added tables, each table it
+ *   lacks with the SQL that adds it, and what naming it costs where tables are Live already. Save, Back or Cancel.
+ * Nothing is checked here: the server holds the name to its rules and says why it refuses one.
+ * `ui`: `{ step, picked, typed, saving }`, the page's own state of it.
+ */
+export function renderNamePublication(o, review, ui = {}) {
+  const { step = "choose", picked = null, typed = "", saving = false } = ui;
+  const cancel = button("Cancel", { cancelPublication: "", popClose: "" }, "small", { disabled: saving });
+  if (o === null) return `<p class="dim">Reading your database's publications…</p>${cancel}`;
+  if ("failure" in o) return `${renderFailure(o.failure)}${cancel}`;
+  if (!o.naming.allowed) return `<p class="note">${esc(`You can't name a publication here: ${o.naming.message}. ${o.naming.fix}.`)}</p>${cancel}`;
+  if (step === "review") {
+    const back = button("Back", { backPublication: "" }, "small", { disabled: saving });
+    if (review === null) return `<p class="dim">Checking the publication…</p><p class="pop-actions">${back} ${cancel}</p>`;
+    if ("failure" in review) return `${renderFailure(review.failure)}<p class="pop-actions">${back} ${cancel}</p>`;
+    return `<form class="pick syncpick pub-review" data-pub-review="" autocomplete="off">` +
+      `<p class="asks">${esc(`Name ${review.name} in the sources file?`)}</p>${publicationCheckHtml(review.check)}${switchHtml(review.switch)}` +
+      `<p class="note">${esc("Mason reads the publication it is given as it is. It never changes it.")}</p>` +
+      `<p class="pop-actions">${sendButton("Save", "Saving…", {}, "primary small", { busy: saving, submit: true })} ${back} ${cancel}</p></form>`;
+  }
+  const total = o.tables.length;
+  const ticked = picked ?? (o.now !== null && o.publications.some((p) => p.name === o.now.name) ? o.now.name : o.publications[0]?.name ?? "");
+  const radio = (value, label, what) => `<label class="choice"><input type="radio" name="pub" value="${esc(value)}"${value === ticked ? " checked" : ""}> ` +
+    `<span class="choice-body"><span><span class="choice-label">${esc(label)}</span>${o.now !== null && value === o.now.name ? ` <span class="dim">(current)</span>` : ""}</span>${what}</span></label>`;
+  const pubs = o.publications.map((p) => radio(p.name, p.name,
+    `<span class="choice-what">${esc(`${p.allTables ? "For all tables." : `Carries ${n(p.carries.length)} of the ${tablesCount(total)} added.`} Publishes ${publishWords(p.publish)}.`)}</span>` +
+    (p.publishesChanges ? "" : `<span class="choice-cost high">${esc("Live needs insert, update and delete.")}</span>`)));
+  const other = radio("", "Another name", `<span class="choice-what">${esc("For a publication the tables' owner is about to make.")}</span>` +
+    `<input type="text" name="typed" class="pub-typed" value="${esc(typed)}" aria-label="The publication's name" spellcheck="false">`);
+  const create = o.create.sql ? `<p class="note">${esc(`To make one for the added tables, run this as their owner, on the primary. Then name it here.`)}</p>` +
+    `<pre class="sql"><code>${esc(o.create.sql)}</code></pre>` : "";
+  return `<form class="pick syncpick pub-choose" data-pub-form="" autocomplete="off">` +
+    `<fieldset><legend>The publication Live reads</legend>` +
+    `<p class="note">${esc("Mason can't make its own publication here. Choose one the tables' owner made, or name one they are about to make.")}</p>` +
+    `${o.publications.length ? "" : `<p class="dim">${esc("Your database has no publication yet.")}</p>`}` +
+    `<div class="radios">${pubs.join("")}${other}</div>${create}</fieldset>` +
+    `${button("Review", {}, "primary small", { submit: true })} ${cancel}</form>`;
+}
+
+/** What saving the name did, beside the control it was opened from: the name saved, then the publication checked again. */
+export function renderPublicationSaved(b) {
+  const head = b.saved.already ? `Nothing changed: the sources file names ${b.saved.publication} already.` : `Saved: Live reads publication ${b.saved.publication}.`;
+  return `<div class="done"><p class="headline">${esc(head)}</p>${publicationCheckHtml(b.check)}${switchHtml(b.switch)}` +
+    `${button("Dismiss", { dismissPublication: "", popClose: "" }, "small")}</div>`;
 }
 
 /** The cards over the list: the tables added of all, those synced, those failed and the copies' rows (`/api/state`
@@ -780,7 +883,7 @@ export function sizeCellOf(sizes) {
  */
 export function renderTables(s, ui = {}) {
   const { removing = null, choosing = null, columns = null, outcome = null, ticked = null, filter = "", failed = false, sizes, syncing = [], adding = [], shares = new Map(), before = new Map(), synced = null, open = () => false, limit = TABLE_ROWS, order = null,
-    syncOpen = null, syncChoice = null, syncAsk = null, syncPicked = null, savingColumns = null, sending = () => false, syncAll = null } = ui;
+    syncOpen = null, syncChoice = null, syncAsk = null, syncPicked = null, savingColumns = null, sending = () => false, syncAll = null, pubName = null } = ui;
   const now = ui.now ?? Date.now();
   // WHETHER A ROW'S ACTION IS BEING SENT (`ctx.sending`, by its key: `add:`, `sync:`, `columns:`, `remove:`, `syncsave:`
   // and the table), so its control says so, disabled, in its room; `adding`, `syncing` and `savingColumns` say the same
@@ -986,6 +1089,13 @@ export function renderTables(s, ui = {}) {
     pops.push(pop(SYNC_ALL_ID, "failure" in syncAll.outcome ? `${renderFailure(syncAll.outcome.failure)}<p class="pop-actions">${button("Dismiss", { dismissSyncAll: "", popClose: "" }, "small")}</p>`
       : renderSyncAllSaved(syncAll.outcome.saved)));
   }
+  // NAMING THE PUBLICATION (issue 1247): its dialog, or what saving it did, where it was opened from
+  if (pubName !== null && pubName.from !== null && readOnly === null && (pubName.open || pubName.outcome)) {
+    const at = pubAnchor(pubName.from);
+    pops.push(pop(at.anchor, pubName.open ? renderNamePublication(pubName.offer, pubName.review, { step: pubName.step, picked: pubName.picked, typed: pubName.typed, saving: sending("pubname:") })
+      : "failure" in pubName.outcome ? `${renderFailure(pubName.outcome.failure)}<p class="pop-actions">${button("Dismiss", { dismissPublication: "", popClose: "" }, "small")}</p>`
+      : renderPublicationSaved(pubName.outcome.saved), { kind: pubName.open ? "dialog" : "status", label: pubName.open ? "Name a publication" : "", orAnchor: at.orAnchor }));
+  }
   return stray + (viewOnly !== null ? readOnlyLine("Tables are not added, removed or synced", viewOnly)
     : readOnly === null ? "" : `<p class="count">You can't add or remove tables from this page. ${esc(readOnly)}${deployLink(s.sourcesReadOnlyKind, s.pageDeployDocs)}</p>`) +
     allLine + matching + addedHtml + otherHtml + pops.join("") + moreRows("tables", Math.min(limit, shown), shown, TABLE_ROWS) + sizesFailed +
@@ -1040,6 +1150,10 @@ export const page = {
       // whether the tables with their own switch too, the big tables ticked, the step, what saving it would do (the
       // plan, read again at each change of the ticks), and what saving did — beside its line until dismissed
       syncAll: { open: false, choice: null, picked: null, switchOwn: false, big: [], step: "choose", plan: null, outcome: null },
+      // NAMING THE PUBLICATION LIVE READS (issue 1247): open or not, where it was opened from (a table, or "" for all
+      // tables), the publications read (`GET api/publication`), the one ticked and the name typed, the step, the name
+      // checked, and what saving did — beside the control it was opened from until dismissed
+      pubName: { open: false, from: null, offer: null, picked: null, typed: "", step: "choose", review: null, outcome: null },
       // whether the table whose form is open was added when it opened (its column form, issue 884: else Columns…, its
       // add); what is being sent is the shell's (`ctx.sending`)
       choosingAdded: false };
@@ -1059,7 +1173,7 @@ export const page = {
     // refresh in between (its rows and its added marks may be minutes old) — and is written from the latest state again
     // once they Add, Cancel or confirm.
     const hold = () => {
-      const held = m.choosing !== null || m.removing !== null || m.syncOpen !== null || m.syncAll.open;
+      const held = m.choosing !== null || m.removing !== null || m.syncOpen !== null || m.syncAll.open || m.pubName.open;
       m.heldFilter = held ? m.held === null ? m.filter : m.heldFilter : null;
       m.heldFailed = held ? m.held === null ? m.failed : m.heldFailed : null;
       m.held = held ? m.held ?? state() : null;
@@ -1077,7 +1191,7 @@ export const page = {
       for (const id of [...m.watching]) if (!syncs.has(id)) m.watching.delete(id);
       for (const y of syncs.values()) {
         if (y.state === "syncing") { m.watching.add(y.id); continue; }
-        if (!m.watching.has(y.id) || m.choosing !== null || m.removing !== null || m.syncOpen !== null || m.syncAll.open) continue;
+        if (!m.watching.has(y.id) || m.choosing !== null || m.removing !== null || m.syncOpen !== null || m.syncAll.open || m.pubName.open) continue;
         m.watching.delete(y.id);
         const table = y.tables.find((x) => s.tables.some((t) => t.table === x)) ?? y.tables[0];
         m.outcome = null;
@@ -1194,6 +1308,43 @@ export const page = {
         return "body" in r;
       },
       dismissSyncAll() { m.syncAll.outcome = null; },
+      /** Name a publication (issue 1247), opened from a table's Sync choice (`from`: the table) or the sync for all
+       *  tables' ("") in its place: the database's publications read now, once. */
+      async namePublication(from) {
+        m.pubName = { open: true, from, offer: null, picked: null, typed: "", step: "choose", review: null, outcome: null };
+        m.syncOpen = null; m.syncChoice = null; m.syncAsk = null; m.syncPicked = null;
+        m.syncAll = { ...m.syncAll, open: false, choice: null, plan: null, step: "choose" };
+        m.choosing = null; m.removing = null; m.outcome = null; m.synced = null; hold();
+        const r = await ctx.ask(publicationPath());
+        if (!m.pubName.open || m.pubName.from !== from) return false;
+        m.pubName.offer = "failure" in r ? { failure: r.failure } : r.body;
+        return true;
+      },
+      /** The name chosen or typed, checked against the added tables before it is saved: the review step. A check begun
+       *  before another name was asked is not this review's. */
+      async reviewPublication(name) {
+        const p = m.pubName;
+        if (!p.open || p.offer === null || "failure" in p.offer || typeof name !== "string") return false;
+        p.step = "review"; p.review = null; p.asked = name;
+        const r = await ctx.ask(publicationPath(name));
+        if (!m.pubName.open || m.pubName.asked !== name || m.pubName.step !== "review") return false;
+        m.pubName.review = "failure" in r ? { failure: r.failure } : r.body;
+        return true;
+      },
+      backPublication() { m.pubName.step = "choose"; m.pubName.review = null; },
+      cancelPublication() { m.pubName = { ...m.pubName, open: false, offer: null, review: null, step: "choose" }; hold(); },
+      /** Save it (`POST api/publication`, the one writer of the sources file): the answer beside the control it was
+       *  opened from — the name saved and the publication checked again —, then the state. */
+      async savePublication() {
+        const p = m.pubName;
+        if (!p.open || p.step !== "review" || p.review === null || "failure" in p.review || typeof p.asked !== "string") return false;
+        const r = await ctx.send("pubname:", "api/publication", json("POST", { name: p.asked }), { refresh: ["api/state"], onAnswer: (r) => {
+          m.pubName = { open: false, from: p.from, offer: null, picked: null, typed: "", step: "choose", review: null, outcome: "failure" in r ? { failure: r.failure } : { saved: r.body } };
+          hold();
+        } });
+        return "body" in r;
+      },
+      dismissPublication() { m.pubName.outcome = null; },
       askRemoveTable(table) { m.removing = table; m.choosing = null; m.syncOpen = null; m.outcome = null; m.synced = null; hold(); },
       cancelRemoveTable() { m.removing = null; hold(); },
       /** Remove a table (`mason remove`), once asked: the answer beside its actions, then the state read again. */
@@ -1232,7 +1383,7 @@ export const page = {
       },
       dismissSynced() { m.synced = null; },
       /** Escape with no question open: the answer or refusal beside a row goes, as its Dismiss does */
-      dismissAnswer() { m.outcome = null; m.synced = null; m.syncAll.outcome = null; },
+      dismissAnswer() { m.outcome = null; m.synced = null; m.syncAll.outcome = null; m.pubName.outcome = null; },
       /** The search box's text: kept here, so every poll writes the lists filtered by it. */
       filterTables(text) { m.filter = text; m.limit = TABLE_ROWS; layOut(); },
       /** Failed only, beside it: the failed tables alone (true), or every table (anything else). */
@@ -1267,7 +1418,7 @@ export const page = {
           "tables-cards": latest ? renderTablesCards(latest) : "",
           tables: s ? renderTables(s, { removing: m.removing, choosing: m.choosing, columns: m.columns, outcome: m.outcome, ticked: m.ticked, now: m.heldNow ?? ctx.now().getTime(),
             filter: m.held ? m.heldFilter : m.filter, failed: m.held ? m.heldFailed : m.failed, sending: ctx.sending, shares: monotone.of(latest ?? s), before: monotone.before, synced: m.synced, open: opened.has, limit: m.limit, order: m.order,
-            syncOpen: m.syncOpen, syncChoice: m.syncChoice, syncAsk: m.syncAsk, syncPicked: m.syncPicked, syncAll: m.syncAll,
+            syncOpen: m.syncOpen, syncChoice: m.syncChoice, syncAsk: m.syncAsk, syncPicked: m.syncPicked, syncAll: m.syncAll, pubName: m.pubName,
             sizes: sizes === undefined ? undefined : sizes.failure ? { failure: sizes.failure } : sizes.body }) : "",
         };
       },
@@ -1283,6 +1434,15 @@ export const page = {
           return actions.reviewSyncAll();
         }
         if (form.dataset?.syncAllReview !== undefined) return actions.saveSyncAll();
+        // naming the publication: the one ticked, or the name typed (sent as it is: the server holds it to its rules)
+        if (form.dataset?.pubForm !== undefined) {
+          const f = new FormData(form);
+          const picked = f.get("pub") ?? m.pubName.picked ?? "";
+          m.pubName.typed = String(f.get("typed") ?? m.pubName.typed);
+          m.pubName.picked = picked;
+          return actions.reviewPublication(picked === "" ? m.pubName.typed.trim() : picked);
+        }
+        if (form.dataset?.pubReview !== undefined) return actions.savePublication();
         if (form.dataset?.pickForm === undefined) return null;
         const table = form.dataset.pickForm, saving = m.choosingAdded && table === m.choosing;
         const f = new FormData(form);
@@ -1328,11 +1488,15 @@ export const page = {
         if (d.cancelSyncAll !== undefined) return actions.cancelSyncAll() ?? true;
         if (d.backSyncAll !== undefined) return actions.backSyncAll() ?? true;
         if (d.dismissSyncAll !== undefined) return actions.dismissSyncAll() ?? true;
+        if (d.namePublication !== undefined) return actions.namePublication(d.namePublication);
+        if (d.cancelPublication !== undefined) return actions.cancelPublication() ?? true;
+        if (d.backPublication !== undefined) return actions.backPublication() ?? true;
+        if (d.dismissPublication !== undefined) return actions.dismissPublication() ?? true;
         return null;
       },
       toggle: (target) => opened.toggle(target),
       /** Escape with no question or form open: the answer beside a row goes (null: none is shown) */
-      dismiss() { if (m.outcome === null && m.synced === null && m.syncAll.outcome === null) return null; actions.dismissAnswer(); return true; },
+      dismiss() { if (m.outcome === null && m.synced === null && m.syncAll.outcome === null && m.pubName.outcome === null) return null; actions.dismissAnswer(); return true; },
       input(target) {
         // a choice ticked in an open Sync choice: kept, so a rewrite of the part writes it as ticked (nothing to paint now)
         if (target.name === "sync" && target.form?.dataset?.syncForm === m.syncOpen) { m.syncPicked = target.value; return null; }
@@ -1340,6 +1504,12 @@ export const page = {
         if (target.form?.dataset?.syncAllForm !== undefined) {
           if (target.name === "sync") m.syncAll.picked = target.value;
           if (target.name === "switchOwn") m.syncAll.switchOwn = target.checked === true;
+          return null;
+        }
+        // the publication ticked, or the name typed (which ticks Another name): kept, so a rewrite writes them as they are
+        if (target.form?.dataset?.pubForm !== undefined) {
+          if (target.name === "pub") m.pubName.picked = target.value;
+          if (target.name === "typed") { m.pubName.typed = target.value; m.pubName.picked = ""; }
           return null;
         }
         if (target.name === "big" && target.form?.dataset?.syncAllReview !== undefined) {

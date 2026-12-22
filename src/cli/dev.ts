@@ -50,6 +50,8 @@ import { newToken } from "./security.ts";
 import { alive, liveRun, processStart } from "./runs.ts";
 import { DEMO_DIR, DUCK_FILE, projectReadOnlySetting, projectSource, projectWriteRefusal, startSettingRefusal, theProject, writeConfig, type PostgresListener, type ProjectConfig } from "./project.ts";
 import { boundedLiveChecks } from "./sync-choice.ts";
+import { boundedRead } from "./publication-name.ts";
+import type { PgConnection } from "../cdc/pg-wire.ts";
 import { closedWithin, closingOnce, DEMO_STILL_CLOSING, demoChanges, demoChangesRefusal, demoPort, demoSettings, openDemo } from "./demo.ts";
 import { postgresApiUrl, readPgTls, type PgListenerSettings } from "../api/postgres/listener.ts";
 import { connectDatabase } from "../lib/database-name.ts";
@@ -400,7 +402,8 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
   // altered (src/duck/publication.ts); else Mason makes its own, carrying the replicated tables alone. What the run
   // before made, as it recorded it, is what goes when no table is replicated (madeReplication)
   const named = namedPublication(src, process.env);
-  const repl = projectReplication(cfg.name, src.name, named?.name ?? null);
+  // (a `let`: a publication named while the run is up is read from then on, issue 1247 — `added` below)
+  let repl = projectReplication(cfg.name, src.name, named?.name ?? null);
   const before = madeReplication(cfg, src.name);
   if (replicating) {
     begin("Checking logical replication");
@@ -658,6 +661,20 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
     runWarnings.push(...notes);
     fileNotes = notes;
     sources = { file: r.file, tables: r.tables, problem: r.problem, refused: untaken };
+    // A PUBLICATION NAMED WHILE THE RUN IS UP (issue 1247: from the web page, mason publication, or the file edited):
+    // read from now on, with no restart, once the file is taken as it is. The sync retires what the slot read before, as
+    // a start does (staleReplication), and catches each replicated table up by one poll
+    if (r.problem === null && !("message" in read) && cfg.demo !== true) {
+      const n = namedPublication(read, process.env);
+      const next = projectReplication(cfg.name, src.name, n?.name ?? null);
+      if (next.publication !== repl.publication || next.owned !== repl.owned) {
+        const stale = sync.streams() ? staleReplication(repl, next) : null;
+        logLine(`[sync] the sources file names ${next.owned ? `no publication now, so Mason reads its own, ${next.publication}` : `publication ${next.publication} now`}` +
+          (stale !== null ? `. ${stale.why}` : ""));
+        repl = next;
+        sync.usePublication(next);
+      }
+    }
     sync.setViews(now.views ?? []);
     sync.setCollations(now.collations ?? []);
     // the tables an edit just wrote (mason add, now or while Mason was stopped: src/cli/confirmed.ts): their entry written
@@ -916,6 +933,14 @@ async function run(o: DevOptions, hosted: Hosted): Promise<number> {
       catch (e) { return refused(`the database's checks could not be read: ${(e as Error).message}`); }
       finally { c.pg.close(); }
     },
+    // the database's publications, read to name one (issue 1247): read-only, over one connection, bounded and closed as
+    // Live's checks are. The demo database has no change log: none
+    ...(cfg.demo === true ? {} : { publications: { project: cfg.name, read: async <T>(work: (pg: PgConnection) => Promise<T>): Promise<T> => {
+      const c = await connectSource(source);
+      if ("failure" in c) throw new Refusal(503, "Mason could not connect to the database to read its publications now: mason doctor says why");
+      try { return await boundedRead(c.pg, work, (m) => say(`  the database's publications: ${m}`)); }
+      finally { c.pg.close(); }
+    } } }),
     log: (m) => say(`  ${m}`),
     logs,
     // the web page's own errors (POST /api/ui/error): ui_error events, at most UI_ERRORS_PER_MINUTE a minute, and a count for /metrics

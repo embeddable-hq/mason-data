@@ -567,6 +567,86 @@ test("a switch of publication on a running project, with a transaction open acro
   assert.equal(psql(url, `SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE '${tag}_ps%'`), "1", "one slot, the run's: the one before is gone");
 });
 
+// ISSUE 1247: A PUBLICATION NAMED WHILE THE RUN IS UP (from the web page, or `mason publication`) is read at once, with
+// no restart, as a start reads it (`staleReplication`, issue 893): the slot made under the one read before is dropped,
+// with Mason's own publication when that was it, made anew under the new one, and each replicated table caught up by one
+// poll. A transaction open across the switch loses nothing, and the stream goes on. The owner's publication is never
+// dropped.
+test("a publication named while the run is up is read at once: the slot made anew, the table caught up by one poll, a transaction open across it lost nothing (issue 1247)", { skip }, async () => {
+  const db = `${tag}_live`, url = urlOf(db);
+  psql(adminUrl!, `CREATE DATABASE ${db}`);
+  psql(url, "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items SELECT g, 'v' || g FROM generate_series(1, 20) g");
+  const parsed = parseSource(url);
+  if ("problem" in parsed) throw new Error(parsed.problem);
+  const [ITEMS] = await tablesOf(parsed.source, ["public.items"]);
+  const slot = `${tag}_live`;
+  const own = { slot, publication: `${tag}_live_own`, owned: true };
+  const named = { slot, publication: `${tag}_live_app`, owned: false };
+  const logged: string[] = [];
+  const recorded: boolean[] = [];
+  const store = await DuckStore.open(path.join(dir, "live.db"), (l) => logged.push(l));
+  const sync = new Sync(store, parsed.source, db, (l) => logged.push(l), 1_000, "replication", own, { onReplication: (made) => recorded.push(made) });
+  const items = (): string => psql(url, "SELECT id, v FROM items ORDER BY 1");
+  const equal = async (step: string, from: number): Promise<void> => {
+    await sync.caughtUp(20_000).catch((e: unknown) => { throw new Error(`${step}: ${(e as Error).message}\n${logged.slice(from).join("\n")}`); });
+    assert.equal(await rowsOf(store, "SELECT id, v FROM public.items ORDER BY 1"), items(), `items ${step}\n${logged.slice(from).join("\n")}`);
+  };
+  const said = async (line: RegExp, from: number, step: string): Promise<void> => {
+    for (const until = Date.now() + 30_000; !logged.slice(from).some((l) => line.test(l));) {
+      if (Date.now() > until) throw new Error(`${step}: never said ${line}:\n${logged.slice(from).join("\n")}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  let next = 100;
+  /** the switch to `now` on the running sync, with a write transaction open across it, committed once it waits */
+  const switchTo = async (now: typeof own, create: string | null, step: string): Promise<void> => {
+    const from = logged.length;
+    const open = spawn("psql", ["-X", "-q", "-v", "ON_ERROR_STOP=1", url], { stdio: ["pipe", "ignore", "pipe"] });
+    after(() => { if (open.exitCode === null) open.kill(); });
+    let err = "";
+    open.stderr.on("data", (d: Buffer) => { err += d.toString(); });
+    const exited = new Promise<void>((resolve, reject) => open.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`psql exited ${code}: ${err}`))));
+    const a = next++, b = next++;
+    open.stdin.write(`BEGIN; INSERT INTO items VALUES (${a}, 'open across ${step}'); UPDATE items SET v = 'updated across ${step}' WHERE id = 2; DELETE FROM items WHERE id = ${3 + a % 7}; SELECT pg_sleep(0);\n`);
+    for (const until = Date.now() + 10_000; psql(url, `SELECT count(*) FROM pg_stat_activity WHERE datname = '${db}' AND backend_xid IS NOT NULL AND state = 'idle in transaction'`) === "0";) {
+      if (Date.now() > until) throw new Error(`the open transaction never took its xid; psql said ${err}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (create !== null) psql(url, create);
+    sync.usePublication(now);
+    await new Promise((r) => setTimeout(r, 1_500));
+    open.stdin.end(`INSERT INTO items VALUES (${b}, 'last of ${step}'); COMMIT;\n`);
+    await exited;
+    await said(new RegExp(`^reading publication ${now.publication}`), from, step);
+    await equal(`after ${step}`, from);
+    const lines = logged.slice(from);
+    assert.ok(!lines.some((l) => /^synced /.test(l)), `not synced again whole at ${step}:\n${lines.join("\n")}`);
+    assert.ok(lines.some((l) => l.startsWith(`made replication slot ${slot} at `)), `the slot is made anew at ${step}:\n${lines.join("\n")}`);
+    assert.ok(lines.some((l) => /^caught up public\.items by one poll after the slot was made/.test(l)), `caught up by one poll at ${step}:\n${lines.join("\n")}`);
+    // and the stream goes on past it
+    psql(url, `INSERT INTO items VALUES (${next++}, 'after ${step}'); UPDATE items SET v = 'moved by ${step}' WHERE id = 1`);
+    await equal(`streamed after ${step}`, from);
+  };
+  try {
+    await sync.open();
+    sync.setTables([ITEMS!]);
+    await sync.once();
+    await equal("after the first sync", 0);
+    assert.deepEqual(recorded, [true]);
+    await switchTo(named, `CREATE PUBLICATION ${named.publication} FOR TABLE items`, "own to named");
+    assert.equal(psql(url, `SELECT count(*) FROM pg_publication WHERE pubname = '${own.publication}'`), "0", "Mason's own publication is dropped with the switch");
+    assert.deepEqual(recorded, [true, false, true], "the run records the slot dropped, then made under the new one");
+    // the same name again: nothing to do
+    const before = logged.length;
+    sync.usePublication(named);
+    await sync.once();
+    assert.ok(!logged.slice(before).some((l) => /slot/.test(l)), logged.slice(before).join("\n"));
+    await switchTo(own, null, "named to own");
+    assert.equal(psql(url, `SELECT count(*) FROM pg_publication WHERE pubname = '${named.publication}'`), "1", "the owner's publication is never dropped");
+    assert.equal(psql(url, `SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE '${tag}_live%'`), "1", "one slot, the run's");
+  } finally { await sync.stop(); await store.close(); }
+});
+
 // THE SECOND REVIEW OF PR 897: a slot made again while a table's copy and catch-up run beside it, with a transaction
 // open across the slot's creation. Marked behind before the slot existed, the table's catch-up — queued behind its copy,
 // polling while CREATE_REPLICATION_SLOT waited on the transaction — took that mark and ended it: the transaction then

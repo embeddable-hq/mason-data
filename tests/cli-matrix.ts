@@ -33,6 +33,8 @@ export const MATRIX_ARGS: Readonly<Record<string, readonly string[]>> = {
   add: ["no_such_table", "--sync", "poll 30s"],
   remove: ["no_such_table"],
   wait: ["--timeout", "1"],
+  // the list: reads the database (or asks the run), writes nothing
+  publication: [],
   user: ["list"],
   // no URL: refused in every state, with the way out (stdin is closed, so a server would end at once)
   mcp: [],

@@ -17,12 +17,13 @@ import type { Failure, FailureCode } from "./command.ts";
 import type { SourceTable } from "./preflight.ts";
 import type { LiveCheck, LiveVerdict } from "./sync-choice.ts";
 import { addedTables, catalogTable, chooseColumns, clashReason, copiedColumns, declaredReferences, editProblem, effectiveSync, entryComments, entryFields, entryName, entryProblems, everyColumnLeavesOut, findEntry, noKeyReason, parseSourceText, sourceFailure, sourceFileNames, sourcesDir,
-  referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withFileSync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
+  referenceKey, referenceProblems, referenceValue, unaddableReason, usableUniqueKey, withEntrySync, withFilePublication, withFileSync, withoutTable, withReferences, withTable, type CatalogColumn, type CatalogTable, type EntryFields, type ProjectSource, type SourceFile,
   type Reference, type TableEntry, type WrittenEntry } from "./sources.ts";
 import { BIG_TABLE_ROWS, COSTLY_POLL_ROWS, COSTLY_POLL_SECONDS, syncText, type AskedSync, type TableSync } from "../lib/table-sync.ts";
 import { projectWriteRefusal } from "./project.ts";
 import { DISK_SHORT, diskFit, diskShortWords, syncedEstimate, type DiskFit, type DiskRoom, type DiskUnknown } from "../duck/disk-fit.ts";
 import { relationKey } from "../lib/relation-key.ts";
+import { namingRefusal, publicationNameProblem } from "./publication-name.ts";
 
 /** A refusal the command shows as it is; `failure` is how the web page says it (the CLI's Failure: why, fix, next), by
  *  default the message alone under the status's code; `extra`, keys its answer carries beside it (a table that likely
@@ -55,7 +56,7 @@ const uncheckedEdit = (root: string, file: string, what: string, byHand: string)
  * lines cut on purpose (`dropped`). Else nothing is written, and the edit is refused with what to write by hand
  * (`byHand`). An edit that cannot be checked never reports success.
  */
-function writeChecked(at: EditTarget, text: string, expected: readonly TableEntry[], byHand: string, dropped: readonly string[] = [], top?: { sync: TableSync }): void {
+function writeChecked(at: EditTarget, text: string, expected: readonly TableEntry[], byHand: string, dropped: readonly string[] = [], top?: { sync?: TableSync; publication?: string }): void {
   const problem = editProblem({ text: at.text, parsed: at.parsed }, text, expected, dropped, top);
   if (problem !== null) throw uncheckedEdit(at.root, at.file, problem, byHand);
   fs.writeFileSync(at.file, text);
@@ -710,4 +711,27 @@ export function setSyncForAll(at: EditTarget, db: EditCatalog, o: SyncForAllAsk)
     writeChecked(at, r.text, entries, [`write sync: ${plan.sync} at the top`, ...changedEntries.map((e) => `write its entry as ${entryLine(e)}`)].join(", and "), [], { sync: o.sync });
   }
   return { ...plan, already, file: at.file };
+}
+
+/** What naming a publication wrote: its name, the sources file, and whether the file named it so already. */
+export interface PublicationSet { publication: string; file: string; already: boolean }
+
+/**
+ * THE PUBLICATION NAMED AT THE TOP OF THE SOURCES FILE (issue 1247: the web page and `mason publication`), through the
+ * one writer: `publication: <name>` set, every other byte as it was, read back before it is written. Refused, nothing
+ * written: a name the sources file could not read as one (`publicationNameProblem`), and a file whose publication is read
+ * from a variable, or that names none while PG_PUBLICATION is set (`namingRefusal`): the variable is changed instead.
+ * `publication: null` (Mason's own, on purpose) is replaced, as a literal name is.
+ */
+export function setPublication(at: EditTarget, name: string, own: string, env: Readonly<Record<string, string | undefined>>): PublicationSet {
+  const problem = publicationNameProblem(name, own);
+  if (problem !== null) throw new Refusal(400, problem, { message: problem, code: "usage", fix: "name a publication the tables' owner made, or one they are about to make" });
+  const refused = namingRefusal(at.parsed, env);
+  if (refused !== null) throw new Refusal(409, refused.message, { message: refused.message, code: "refused", fix: refused.fix });
+  const was = at.parsed.publication;
+  if (was !== null && "literal" in was && was.literal === name) return { publication: name, file: at.file, already: true };
+  const r = withFilePublication(at.text, name);
+  if ("problem" in r) throw new Refusal(409, `${path.relative(at.root, at.file)} cannot be edited: ${r.problem}`);
+  writeChecked(at, r.text, at.parsed.tables, `write publication: ${JSON.stringify(name)} at the top`, [], { publication: name });
+  return { publication: name, file: at.file, already: false };
 }

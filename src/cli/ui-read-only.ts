@@ -18,7 +18,7 @@
  * `MASON_UI_READ_ONLY_ALLOW=tables` (issue 789): A READ-ONLY PAGE THAT STILL EDITS ITS TABLES, for a page embedded in a
  * site that does the rest itself (its users, say). It lets through exactly the Tables page's changes — the method and the
  * path the router reads (`AREA_ROUTES`: Add, Columns… and Name its key… are `POST /api/pick`, Remove `POST /api/remove`,
- * Sync now `POST /api/sync`), never a prefix and never a pattern — and every other change the page asks for is refused
+ * Sync now `POST /api/sync`, Sync for all tables `POST /api/sync-all`, Name a publication… `POST /api/publication`), never a prefix and never a pattern — and every other change the page asks for is refused
  * by the same rule as before: still REFUSED BY RULE, the allowance a closed list of exact routes. Those routes ask
  * `projectWriteRefusal` as before, so `MASON_PROJECT_READONLY=1` still refuses an Add or a Remove. Set empty, it is
  * unset. Set without `MASON_UI_READ_ONLY=1` it refuses the start: an allowance on a page that is not read-only says the
@@ -72,8 +72,8 @@ const NAME = "<name>";
  */
 export const AREA_ROUTES: Readonly<Record<PageArea, ReadonlyArray<readonly [method: string, path: string]>>> = {
   // Add, Columns… and Name its key… (POST /api/pick), Remove (POST /api/remove), Sync now (POST /api/sync), Sync for
-  // all tables (POST /api/sync-all)
-  tables: [["POST", "/api/pick"], ["POST", "/api/remove"], ["POST", "/api/sync"], ["POST", "/api/sync-all"]],
+  // all tables (POST /api/sync-all), naming the publication Live reads (POST /api/publication, issue 1247)
+  tables: [["POST", "/api/pick"], ["POST", "/api/remove"], ["POST", "/api/sync"], ["POST", "/api/sync-all"], ["POST", "/api/publication"]],
   // Add a user (POST /api/users), Disable, Enable, Connects from… (POST /api/users/<name>/disable|enable|from), Remove
   users: [["POST", "/api/users"], ["POST", `/api/users/${NAME}/disable`], ["POST", `/api/users/${NAME}/enable`], ["POST", `/api/users/${NAME}/from`],
     ["DELETE", `/api/users/${NAME}`]],

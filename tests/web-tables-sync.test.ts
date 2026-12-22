@@ -906,3 +906,47 @@ test("the app: a refused save is said over the form, its boxes as they were tick
   await app.poll();
   assert.equal(tablesModel(app).choosing, null);
 });
+
+/** The database's publications, as `GET api/publication` answers (src/cli/publication-name.ts PublicationOffer). */
+const PUB_OFFER = { file: "/app/mason/sources/shop.yml", now: null, naming: { allowed: true }, tables: ["public.orders", "public.events"],
+  publications: [{ name: "app_pub", allTables: false, publish: ["insert", "update", "delete"], publishesChanges: true, carries: ["public.orders"] }],
+  create: { name: "mason_shop", sql: "CREATE PUBLICATION mason_shop FOR TABLE public.events, public.orders WITH (publish = 'insert, update, delete');" } };
+const PUB_CHECK = (name: string) => ({ name, exists: true, refused: null, carries: ["public.orders"],
+  lacks: [{ table: "public.events", problem: "missing: public.events", sql: `ALTER PUBLICATION ${name} ADD TABLE public.events;` }] });
+
+test("the app: Name a publication… from the Sync for all tables — the publications read, a name typed and checked, then saved with POST api/publication and the state read; the answer beside the line (issue 1247)", async () => {
+  const { run, app, call } = await appOver();
+  run.answers.set("GET api/publication", run.json(PUB_OFFER));
+  run.answers.set("GET api/publication?name=owner_pub", run.json({ name: "owner_pub", check: PUB_CHECK("owner_pub"), switch: null, naming: { allowed: true }, file: PUB_OFFER.file }));
+  run.answers.set("POST api/publication", run.json({ saved: { publication: "owner_pub", file: PUB_OFFER.file, already: false }, check: PUB_CHECK("owner_pub"), switch: null }));
+  assert.equal(await call<Promise<boolean>>("namePublication", ""), true);
+  assert.deepEqual(run.asked, ["GET api/publication"]);
+  const chooser = popOf(app.view().tables!, "sync-all");
+  assert.match(chooser, /role="dialog" aria-label="Name a publication".*data-pub-form=""/s);
+  assert.match(chooser, /value="app_pub" checked>/);
+  assert.ok(tablesModel(app).held !== null, "the list held still while it is open");
+  // a name typed ticks Another name, and is kept across a rewrite
+  const page = (app as unknown as { pages: Map<string, { input(t: unknown): unknown }> }).pages.get("tables")!;
+  page.input({ name: "typed", value: "owner_pub", form: { dataset: { pubForm: "" } } });
+  assert.match(popOf(app.view().tables!, "sync-all"), /value="" checked>.*name="typed" class="pub-typed" value="owner_pub"/s);
+  run.asked.length = 0;
+  assert.equal(await call<Promise<boolean>>("reviewPublication", "owner_pub"), true);
+  assert.deepEqual(run.asked, ["GET api/publication?name=owner_pub"]);
+  const review = popOf(app.view().tables!, "sync-all");
+  assert.ok(textOf(review).startsWith("Name owner_pub in the sources file? owner_pub carries 1 of the 2 tables added."), textOf(review));
+  assert.match(review, /<code>ALTER PUBLICATION owner_pub ADD TABLE public\.events;<\/code>/);
+  run.asked.length = 0;
+  assert.equal(await call<Promise<boolean>>("savePublication"), true);
+  assert.deepEqual(run.asked, [`POST api/publication ${JSON.stringify({ name: "owner_pub" })}`, "GET api/state"]);
+  assert.ok(textOf(popOf(app.view().tables!, "sync-all")).startsWith("Saved: Live reads publication owner_pub."), textOf(popOf(app.view().tables!, "sync-all")));
+  assert.equal(tablesModel(app).held, null, "the list follows the state again");
+  call("dismissPublication");
+  assert.equal(popOf(app.view().tables!, "sync-all"), "");
+  // Back returns to the choice; Cancel closes it
+  await call("namePublication", "");
+  await call("reviewPublication", "app_pub");
+  call("backPublication");
+  assert.match(popOf(app.view().tables!, "sync-all"), /data-pub-form=""/);
+  call("cancelPublication");
+  assert.equal(popOf(app.view().tables!, "sync-all"), "");
+});
